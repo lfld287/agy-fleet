@@ -152,7 +152,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(worker["mode"], "native")
         self.assertEqual(worker["effectiveProvider"], "google")
         self.assertFalse(worker["requiresCliPreflight"])
-        self.assertEqual(worker["native"]["model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(worker["native"]["model"], "gemini-4-neon-medium")
         self.assertEqual(worker["cli"]["outerModel"], "gemini-3.8-flash-medium")
         self.assertEqual(worker["cli"]["timeoutSeconds"], 600)
         self.assertEqual(worker["cli"]["preflight"]["timeoutSeconds"], 30)
@@ -165,6 +165,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(self.success("slot", "implement"), {
             "slot": "implement", "kind": "role", "target": "worker", "role": worker,
         })
+        self.assertEqual(dump["roles"]["scout"]["native"]["model"], "gemini-4-neon-medium")
         monitor = dump["roles"]["monitor"]
         self.assertEqual(monitor["skill"], "swarm_monitor")
         self.assertEqual(monitor["native"]["model"], "gemini-4-hydrogen-low")
@@ -427,7 +428,7 @@ class ResolveRolesTest(unittest.TestCase):
         worker = self.success("--cwd", nested, "role", "worker", env=env)
         self.assertEqual(worker["promptPath"], str(prompt))
         self.assertEqual(worker["promptSource"], "project")
-        self.assertEqual(worker["native"]["model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(worker["native"]["model"], "gemini-4-neon-medium")
         prompt.unlink()
         prompt.parent.rmdir()
         self.write(nearest / "templates" / "codex" / "worker-codex.config.toml", "")
