@@ -236,7 +236,7 @@ test('concurrent 5-way CLI lazy start spawns only 1 daemon and enforces 0700/060
   mkdirSync(workdir);
   initGitRepo(workdir);
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -276,7 +276,7 @@ test('zombie socket cleanup recovers from real dead UDS socket and refuses non-s
   const sockPath = path.join(sockDir, 'daemon.sock');
   mkdirSync(sockDir, { mode: 0o700 });
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -326,7 +326,7 @@ test('writable cwd mutex, idle writable auto new_session ID rotation, --session-
   mkdirSync(workdir);
   initGitRepo(workdir);
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -401,7 +401,7 @@ test('3-key baseline, allowedPaths rejection (exit 2), --readonly --tools flag, 
   const head = initGitRepo(workdir);
   const readmeSha1 = createHash('sha1').update(readFileSync(path.join(workdir, 'README.md'))).digest('hex');
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi, FAKE_PI_ARGS_LOG: argsLog };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi, FAKE_PI_ARGS_LOG: argsLog };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -463,7 +463,7 @@ test('--readonly runs normally in workspace with target/debug/deps/huge.rcgu.o a
   writeFileSync(artifact, 'compiled-object-bytes\n');
   chmodSync(artifact, 0o000);
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     try {
@@ -502,7 +502,7 @@ test('CLI SIGTERM and SIGKILL disconnect both trigger daemon abort without late 
   mkdirSync(workdir);
   initGitRepo(workdir);
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -551,7 +551,7 @@ test('steer, abort, sessions, daemon status/stop, and preflight subcommands', as
   mkdirSync(workdir);
   initGitRepo(workdir);
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -563,7 +563,7 @@ test('steer, abort, sessions, daemon status/stop, and preflight subcommands', as
   assert.equal(pfOk.code, 0);
   assert.match(pfOk.stdout, /Preflight OK: pi-rpc/);
 
-  const pfMiss = await runCtl(['preflight'], { env: { ...env, GBSTACK_PI_BIN: '/nonexistent/pi' } });
+  const pfMiss = await runCtl(['preflight'], { env: { ...env, AGY_FLEET_PI_BIN: '/nonexistent/pi' } });
   assert.equal(pfMiss.code, 127);
 
   // daemon status when not running -> exit 1 without auto-start
@@ -610,10 +610,10 @@ test('daemon idle TTL auto-exits and leaves no orphan processes', async (t) => {
   initGitRepo(workdir);
   const fakePi = createFakePiStub(tmp);
   const env = {
-    GBSTACK_PI_RPC_SOCK: sockPath,
-    GBSTACK_PI_BIN: fakePi,
-    GBSTACK_PI_IDLE_TTL_MS: '120',
-    GBSTACK_PI_DAEMON_IDLE_TTL_MS: '200',
+    AGY_FLEET_PI_RPC_SOCK: sockPath,
+    AGY_FLEET_PI_BIN: fakePi,
+    AGY_FLEET_PI_IDLE_TTL_MS: '120',
+    AGY_FLEET_PI_DAEMON_IDLE_TTL_MS: '200',
     FAKE_PI_SUBCHILD_FILE: subchildFile,
   };
 
@@ -646,7 +646,7 @@ test('daemon-side baseline & cwd validation failures return exit code 2', async 
   mkdirSync(workdir);
   initGitRepo(workdir);
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -694,9 +694,9 @@ test('pool-full eviction preserves writable cwd mutex during pending spawn', asy
   initGitRepo(repoB);
   const fakePi = createFakePiStub(tmp);
   const env = {
-    GBSTACK_PI_RPC_SOCK: sockPath,
-    GBSTACK_PI_BIN: fakePi,
-    GBSTACK_PI_MAX_SESSIONS: '1',
+    AGY_FLEET_PI_RPC_SOCK: sockPath,
+    AGY_FLEET_PI_BIN: fakePi,
+    AGY_FLEET_PI_MAX_SESSIONS: '1',
     FAKE_PI_EXIT_DELAY_MS: '250',
   };
 
@@ -729,7 +729,7 @@ test('relative --cwd resolves against client working directory across different 
   mkdirSync(subRepo, { recursive: true });
   initGitRepo(subRepo);
   const fakePi = createFakePiStub(tmp);
-  const env = { GBSTACK_PI_RPC_SOCK: sockPath, GBSTACK_PI_BIN: fakePi };
+  const env = { AGY_FLEET_PI_RPC_SOCK: sockPath, AGY_FLEET_PI_BIN: fakePi };
 
   t.after(async () => {
     await stopDaemonQuiet(env);
@@ -758,10 +758,10 @@ test('sessions close without ID preserves idleSweep TTL eviction for subsequent 
   initGitRepo(workdir);
   const fakePi = createFakePiStub(tmp);
   const env = {
-    GBSTACK_PI_RPC_SOCK: sockPath,
-    GBSTACK_PI_BIN: fakePi,
-    GBSTACK_PI_IDLE_TTL_MS: '150',
-    GBSTACK_PI_DAEMON_IDLE_TTL_MS: '10000',
+    AGY_FLEET_PI_RPC_SOCK: sockPath,
+    AGY_FLEET_PI_BIN: fakePi,
+    AGY_FLEET_PI_IDLE_TTL_MS: '150',
+    AGY_FLEET_PI_DAEMON_IDLE_TTL_MS: '10000',
   };
 
   t.after(async () => {

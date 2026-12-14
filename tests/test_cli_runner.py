@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT = ROOT / "scripts" / "preflight-cli.sh"
 RUNNER = ROOT / "scripts" / "run-cli.sh"
-MARKER = "--- GBSTACK_CLI_RESULT_JSON ---"
+MARKER = "--- AGY_FLEET_CLI_RESULT_JSON ---"
 
 
 class CliRunnerTest(unittest.TestCase):
@@ -26,9 +26,9 @@ class CliRunnerTest(unittest.TestCase):
         self.base = Path(temp.name).resolve()
         self.home = self.base / "home"
         self.bin = self.base / "bin"
-        self.user_dir = self.home / ".gemini" / "config" / "gbstack"
+        self.user_dir = self.home / ".gemini" / "config" / "agy-fleet"
         self.workdir = self.base / "workdir"
-        self.project_dir = self.workdir / ".agents" / "gbstack"
+        self.project_dir = self.workdir / ".agents" / "agy-fleet"
         for directory in (self.home, self.bin, self.workdir):
             directory.mkdir(parents=True)
         for tool in ("sh", "bash", "cat", "dirname", "pwd", "printf", "readlink", "rm", "sleep", "touch", "git"):
@@ -40,8 +40,8 @@ class CliRunnerTest(unittest.TestCase):
             "PATH": str(self.bin),
             "HOME": str(self.home),
             "CODEX_HOME": str(self.base / "codex_home"),
-            "GBSTACK_USER_CONFIG_DIR": str(self.user_dir),
-            "GBSTACK_PROJECT_CONFIG_DIR": str(self.project_dir),
+            "AGY_FLEET_USER_CONFIG_DIR": str(self.user_dir),
+            "AGY_FLEET_PROJECT_CONFIG_DIR": str(self.project_dir),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         self.write_user_config({"roles": {"worker": {"mode": "cli"}}})

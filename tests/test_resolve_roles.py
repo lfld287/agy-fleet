@@ -41,21 +41,21 @@ class ResolveRolesTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
         self.home = self.base / "home"
-        self.user_dir = self.home / ".gemini" / "config" / "gbstack"
+        self.user_dir = self.home / ".gemini" / "config" / "agy-fleet"
         self.repo = self.home / "project"
-        self.project_dir = self.repo / ".agents" / "gbstack"
+        self.project_dir = self.repo / ".agents" / "agy-fleet"
         self.repo.mkdir(parents=True)
         self.user_config = self.user_dir / "roles.json"
         self.project_config = self.project_dir / "roles.json"
         self.env = dict(
             os.environ,
             HOME=str(self.home),
-            GBSTACK_USER_CONFIG_DIR="",
-            GBSTACK_PROJECT_CONFIG_DIR="",
+            AGY_FLEET_USER_CONFIG_DIR="",
+            AGY_FLEET_PROJECT_CONFIG_DIR="",
             PYTHONDONTWRITEBYTECODE="1",
         )
-        self.env.pop("GBSTACK_DEFAULT_CONFIG", None)
-        self.env.pop("GBSTACK_ALLOW_PROJECT_CLI", None)
+        self.env.pop("AGY_FLEET_DEFAULT_CONFIG", None)
+        self.env.pop("AGY_FLEET_ALLOW_PROJECT_CLI", None)
 
     def invoke(self, *args, env=None, cwd=None, executable=CLI):
         return subprocess.run(
@@ -346,7 +346,7 @@ class ResolveRolesTest(unittest.TestCase):
     def test_config_env_flags_and_default_path_override(self):
         self.config(self.user_config, self.role("scout", native={"model": "home"}))
         self.config(self.project_config, self.role("plan", native={"model": "project"}))
-        default_env = {key: value for key, value in self.env.items() if not key.startswith("GBSTACK_")}
+        default_env = {key: value for key, value in self.env.items() if not key.startswith("AGY_FLEET_")}
         self.assertEqual(self.success("role", "scout", env=default_env)["native"]["model"], "home")
         self.assertEqual(self.success("role", "plan", env=default_env)["native"]["model"], "project")
         self.assertEqual(self.success("validate")["sources"]["user"], None)
@@ -354,8 +354,8 @@ class ResolveRolesTest(unittest.TestCase):
         self.config(override_user / "roles.json", self.role("scout", native={"model": "explicit"}))
         override_project = self.base / "other-project"
         self.config(override_project / "roles.json", self.role("plan", native={"model": "explicit-project"}))
-        env = dict(default_env, GBSTACK_USER_CONFIG_DIR=str(self.user_dir),
-                   GBSTACK_PROJECT_CONFIG_DIR=str(self.project_dir))
+        env = dict(default_env, AGY_FLEET_USER_CONFIG_DIR=str(self.user_dir),
+                   AGY_FLEET_PROJECT_CONFIG_DIR=str(self.project_dir))
         for option, directory, role, model in [
             ("--user-config-dir", override_user, "scout", "explicit"),
             ("--project-config-dir", override_project, "plan", "explicit-project"),
@@ -371,20 +371,20 @@ class ResolveRolesTest(unittest.TestCase):
         config = json.loads((ROOT / "config" / "roles.default.json").read_text(encoding="utf-8"))
         config["roles"]["worker"]["native"]["model"] = "alternate"
         self.config(default, config)
-        alternate_env = dict(self.env, GBSTACK_DEFAULT_CONFIG=str(default))
+        alternate_env = dict(self.env, AGY_FLEET_DEFAULT_CONFIG=str(default))
         worker = self.success("role", "worker", env=alternate_env)
         self.assertEqual(worker["native"]["model"], "alternate")
         self.assertEqual(worker["promptPath"], str(ROOT / "agents" / "worker.md"))
         self.assertEqual(self.success("validate", env=alternate_env)["sources"]["default"], str(default))
         self.assertEqual(
             self.success("--default-config", default, "validate",
-                         env=dict(alternate_env, GBSTACK_DEFAULT_CONFIG="missing"))["sources"]["default"],
+                         env=dict(alternate_env, AGY_FLEET_DEFAULT_CONFIG="missing"))["sources"]["default"],
             str(default),
         )
 
     def test_project_discovery_git_directory_and_git_file(self):
         env = self.env.copy()
-        del env["GBSTACK_PROJECT_CONFIG_DIR"]
+        del env["AGY_FLEET_PROJECT_CONFIG_DIR"]
         for git_file in [False, True]:
             with self.subTest(git_file=git_file):
                 repo = self.repo / str(git_file)
@@ -394,19 +394,19 @@ class ResolveRolesTest(unittest.TestCase):
                     self.write(repo / ".git", "gitdir: elsewhere\n")
                 else:
                     (repo / ".git").mkdir()
-                config = self.config(repo / ".agents" / "gbstack" / "roles.json", self.role("scout", native={"model": "root"}))
+                config = self.config(repo / ".agents" / "agy-fleet" / "roles.json", self.role("scout", native={"model": "root"}))
                 self.assertEqual(self.success("--cwd", nested, "validate", env=env)["sources"]["project"], str(config))
                 alias = self.base / ("alias-" + str(git_file))
                 alias.symlink_to(nested, target_is_directory=True)
                 self.assertEqual(self.success("--cwd", alias, "role", "scout", env=env)["native"]["model"], "root")
-                nearest = repo / "nested" / ".agents" / "gbstack"
+                nearest = repo / "nested" / ".agents" / "agy-fleet"
                 self.config(nearest / "roles.json", self.role("scout", native={"model": "near"}))
                 self.assertEqual(self.success("role", "scout", env=env, cwd=nested)["native"]["model"], "near")
 
     def test_non_git_probe_and_git_root_bound(self):
         env = self.env.copy()
-        del env["GBSTACK_PROJECT_CONFIG_DIR"]
-        self.config(self.home / ".agents" / "gbstack" / "roles.json", self.role("scout", native={"model": "above"}))
+        del env["AGY_FLEET_PROJECT_CONFIG_DIR"]
+        self.config(self.home / ".agents" / "agy-fleet" / "roles.json", self.role("scout", native={"model": "above"}))
         self.config(self.project_config, self.role("scout", native={"model": "local"}))
         nested = self.repo / "nested"
         nested.mkdir()
@@ -418,12 +418,12 @@ class ResolveRolesTest(unittest.TestCase):
 
     def test_project_probe_prompt_only_ignores_templates(self):
         env = self.env.copy()
-        del env["GBSTACK_PROJECT_CONFIG_DIR"]
+        del env["AGY_FLEET_PROJECT_CONFIG_DIR"]
         (self.repo / ".git").mkdir()
         nested = self.repo / "nested"
         nested.mkdir()
         self.config(self.project_config, self.role("worker", native={"model": "repo"}))
-        nearest = nested / ".agents" / "gbstack"
+        nearest = nested / ".agents" / "agy-fleet"
         prompt = self.write(nearest / "agents" / "worker.md", "local prompt")
         worker = self.success("--cwd", nested, "role", "worker", env=env)
         self.assertEqual(worker["promptPath"], str(prompt))
@@ -961,7 +961,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(worker_native["mode"], "native")
         self.assertIsNone(worker_native["cli"])
 
-        # Project layer MAY define/override cli when --allow-project-cli or GBSTACK_ALLOW_PROJECT_CLI=1 is set
+        # Project layer MAY define/override cli when --allow-project-cli or AGY_FLEET_ALLOW_PROJECT_CLI=1 is set
         self.config(self.project_config, {
             "roles": {"pi-worker": custom_cli_role(args=["--proj"])},
         })
@@ -969,7 +969,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(pi_flag["cli"]["args"], ["--proj"])
         pi_env = self.success(
             "--project-config-dir", self.project_dir, "role", "pi-worker",
-            env=dict(self.env, GBSTACK_ALLOW_PROJECT_CLI="1"),
+            env=dict(self.env, AGY_FLEET_ALLOW_PROJECT_CLI="1"),
         )
         self.assertEqual(pi_env["cli"]["args"], ["--proj"])
 
@@ -981,7 +981,7 @@ class ResolveRolesTest(unittest.TestCase):
                     for cli in (
                         self.success(*options, "--allow-project-cli", "role", "worker")["cli"],
                         self.success(*options, "role", "worker",
-                                     env=dict(self.env, GBSTACK_ALLOW_PROJECT_CLI="1"))["cli"],
+                                     env=dict(self.env, AGY_FLEET_ALLOW_PROJECT_CLI="1"))["cli"],
                     ):
                         if override is None:
                             self.assertIsNone(cli[variant])

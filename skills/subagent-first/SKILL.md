@@ -18,8 +18,8 @@ disable-model-invocation: true
 从已加载的 `subagent-first/SKILL.md` 所在目录解析 `../..` 得到绝对路径 `<PLUGIN_ROOT>`。生效配置（Schema v2，`schemaVersion: 2`，不再支持 v1）是派发角色、模型与审查组的唯一配置来源，按以下顺序合并，后者覆盖前者。
 
 1. `<PLUGIN_ROOT>/config/roles.default.json`
-2. `${GBSTACK_USER_CONFIG_DIR:-$HOME/.gemini/config/gbstack}/roles.json`
-3. `<repo>/.agents/gbstack/roles.json`（安全边界：默认禁止项目层定义或覆写非 `null` 的 `roles.*.cli`，包括其中的 `rework` / `fallback`，防止不可信仓库注入命令或覆写受控工具配置；确需项目级定义时须显式传 `--allow-project-cli` 或设 `GBSTACK_ALLOW_PROJECT_CLI=1`）
+2. `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`
+3. `<repo>/.agents/agy-fleet/roles.json`（安全边界：默认禁止项目层定义或覆写非 `null` 的 `roles.*.cli`，包括其中的 `rework` / `fallback`，防止不可信仓库注入命令或覆写受控工具配置；确需项目级定义时须显式传 `--allow-project-cli` 或设 `AGY_FLEET_ALLOW_PROJECT_CLI=1`）
 
 会话开始时，Coordinator 必须运行 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> dump`。退出码 `1` 表示配置校验失败，停止派发并报告原始错误。解析器报错时先处理错误再派发。派发前以同一 `--cwd` 用 `slot <name>` 解析槽位、`role <id>` 查询角色、`review <id>` 查询审查组，并可用 `cli-roles [--format json|lines]` 列出当前启用的 CLI 角色。`slot` 的 `kind` 指明读取 `role` 还是 `review`，后者用 `review.memberRoles` 获取成员。退出码 `3` 表示查询项缺失或已禁用，按不可用处理并报告受影响的派发。
 
@@ -69,7 +69,7 @@ disable-model-invocation: true
 - 宿主、沙箱、权限或网络等环境阻塞时，外层和 Coordinator 禁止代劳或静默切 Native 绕过限制。上报原始报错、卡点、停写状态、现场残留和选项，等用户拍板。未授权不清理。
 - 低配额时，Coordinator 优先用 `swarm{action:"model", name, model}` 原地切到已配置的 `native.lowQuotaFallback` 或当前生效 CLI profile 的 `outerLowQuotaFallback` 并告知用户。CLI profile 未覆写时沿用基础 `cli.outerLowQuotaFallback`，显式 `null` 则清除。外层切换不改变 `ROLE_ID`、内层 profile、CLI 或提供商。Native 审查成员切换前按 `native.lowQuotaFallbackProvider` 核对切换后的覆盖。只有 `allowSameProviderFallback` 明确为真时才可用已由其他成员覆盖的提供商兜底，且仍须满足适用的提供商数量门槛。无法确认或满足覆盖时按缺家处理。
 - 缺家时执行 `onMissingProvider`，成员失败、证据不全或未覆盖指定范围时执行 `onIncomplete`。`block` 停下交用户决定，`mark-incomplete` 保留已有获授权结果并标 `未审完:`，说明缺项和原因。两种情况下均不得按完整通过放行，也不得静默替换成员。显式 `council` 另按其[收敛规则](../council/SKILL.md) 执行。
-- CLI 内层故障时，先确认进程退出和停写，核对 `GBSTACK_CLI_RESULT_JSON`（`profile`、`effectiveProfile`、`provider`、`exitCode`、`timedOut`、`emptyOutput`）并由 Coordinator 通过 `git status` / `git diff` 只读核对工作区残留，如实报告实际退出码与报错。只读审查失败、超时、空输出或违反只读要求，必须标 `未审完:`，严禁外层代审或代写。工作区存在相对基线的残留改动时，立即保留现场并报告，禁止任何回退。环境阻塞按本节首条处理。
+- CLI 内层故障时，先确认进程退出和停写，核对 `AGY_FLEET_CLI_RESULT_JSON`（`profile`、`effectiveProfile`、`provider`、`exitCode`、`timedOut`、`emptyOutput`）并由 Coordinator 通过 `git status` / `git diff` 只读核对工作区残留，如实报告实际退出码与报错。只读审查失败、超时、空输出或违反只读要求，必须标 `未审完:`，严禁外层代审或代写。工作区存在相对基线的残留改动时，立即保留现场并报告，禁止任何回退。环境阻塞按本节首条处理。
 - 仅当经 `git status` / `git diff`（或非 Git 目录核对）确认相对基线零改动，并确认是配额、限流、登录失效或服务暂不可用等瞬时故障而非环境阻塞时，Coordinator 才能按顺序回退：① 已配置 `cli.fallback`、当前未在用 `fallback`，且用户未锁定主工具/主模型时，按第二节预检 `--profile fallback`，通过后切换 brief 和 runner 的 profile，并按需切换外层 `outerModel`。② 没有可用的 CLI fallback 时，仅当 `cli.fallbackToNativeOnTransientFailure` 为真、有 `native` 配置且用户未锁定 CLI 执行模式时，才用 `native.model`（返工优先用 `native.reworkModel`）回退。审查回退须满足提供商覆盖和回退约束，否则按缺家或未审完处理。
 
 ## 六、外部接口与汇报规范

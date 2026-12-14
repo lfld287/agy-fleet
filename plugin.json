@@ -1,8 +1,8 @@
 {
-  "name": "gbstack",
+  "name": "agy-fleet",
   "version": "1.1.0",
-  "displayName": "GBStack",
+  "displayName": "AGY Fleet",
   "description": "On-demand Swarm Coordinator rules, the subagent-first workflow with 8 on-demand playbooks, 13 Swarm-scoped engineering skills (disabled for normal-chat auto-invocation), four specialized roles (scout, plan, worker, reviewer), a built-in persistent pi-rpc daemon and CLI, and Schema v2 native/cli role configuration with unified preflight and runner scripts.",
-  "homepage": "https://github.com/lfld287/gbstack",
-  "repository": "https://github.com/lfld287/gbstack"
+  "homepage": "https://github.com/lfld287/agy-fleet",
+  "repository": "https://github.com/lfld287/agy-fleet"
 }

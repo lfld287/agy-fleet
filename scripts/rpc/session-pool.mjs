@@ -67,11 +67,11 @@ function findLatestGlobPi(baseDir, subPathSegments) {
  * Resolves the `pi` CLI binary without hardcoded personal paths.
  */
 export function resolvePiBinary() {
-  if (process.env.GBSTACK_PI_BIN) {
-    if (isExecutableFile(process.env.GBSTACK_PI_BIN)) {
-      return process.env.GBSTACK_PI_BIN;
+  if (process.env.AGY_FLEET_PI_BIN) {
+    if (isExecutableFile(process.env.AGY_FLEET_PI_BIN)) {
+      return process.env.AGY_FLEET_PI_BIN;
     }
-    const err = new Error(`GBSTACK_PI_BIN is not an executable file: ${process.env.GBSTACK_PI_BIN}`);
+    const err = new Error(`AGY_FLEET_PI_BIN is not an executable file: ${process.env.AGY_FLEET_PI_BIN}`);
     err.code = 'ENOENT_PI';
     throw err;
   }
@@ -100,7 +100,7 @@ export function resolvePiBinary() {
   }
 
   const err = new Error(
-    'pi executable not found (checked GBSTACK_PI_BIN, PATH, node sibling, nvm/volta/fnm/homebrew/local)'
+    'pi executable not found (checked AGY_FLEET_PI_BIN, PATH, node sibling, nvm/volta/fnm/homebrew/local)'
   );
   err.code = 'ENOENT_PI';
   throw err;
@@ -572,8 +572,8 @@ export class SessionPool {
     this.sessions = new Map();
     this.writableCwdOwners = new Map();
     this.pendingSpawns = 0;
-    this.maxSessions = Math.max(1, Number(process.env.GBSTACK_PI_MAX_SESSIONS) || DEFAULT_MAX_SESSIONS);
-    this.idleTtlMs = Math.max(50, Number(process.env.GBSTACK_PI_IDLE_TTL_MS) || DEFAULT_IDLE_TTL_MS);
+    this.maxSessions = Math.max(1, Number(process.env.AGY_FLEET_PI_MAX_SESSIONS) || DEFAULT_MAX_SESSIONS);
+    this.idleTtlMs = Math.max(50, Number(process.env.AGY_FLEET_PI_IDLE_TTL_MS) || DEFAULT_IDLE_TTL_MS);
 
     const sweepInterval = Math.min(30000, Math.max(50, Math.floor(this.idleTtlMs / 2)));
     this.idleSweep = setInterval(() => this.#sweepIdle(), sweepInterval);
@@ -582,7 +582,7 @@ export class SessionPool {
 
   log(msg, data) {
     const line = `[${new Date().toISOString()}] ${msg}${data !== undefined ? ' ' + JSON.stringify(data) : ''}\n`;
-    const logPath = process.env.GBSTACK_PI_DAEMON_LOG || process.env.GBSTACK_PI_MCP_LOG;
+    const logPath = process.env.AGY_FLEET_PI_DAEMON_LOG;
     if (logPath) {
       try {
         appendFileSync(logPath, line);
@@ -662,7 +662,7 @@ export class SessionPool {
     const workdir = resolveWorkdir(cwd);
     const inGit = detectGitWorktree(workdir);
     verifyBaseline(baseline, workdir, inGit);
-    const requestedModel = model || process.env.GBSTACK_PI_MODEL || null;
+    const requestedModel = model || process.env.AGY_FLEET_PI_MODEL || null;
 
     if (session_id) {
       const sess = this.getSession(session_id);

@@ -27,17 +27,17 @@ const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhi
 const DEFAULT_DAEMON_IDLE_TTL_MS = 30 * 60 * 1000;
 
 export function resolveSocketPath() {
-  if (process.env.GBSTACK_PI_RPC_SOCK) {
-    return path.resolve(process.env.GBSTACK_PI_RPC_SOCK);
+  if (process.env.AGY_FLEET_PI_RPC_SOCK) {
+    return path.resolve(process.env.AGY_FLEET_PI_RPC_SOCK);
   }
   const xdg = process.env.XDG_RUNTIME_DIR;
   if (xdg) {
-    const candidate = path.join(xdg, 'gbstack-pi-rpc', 'daemon.sock');
+    const candidate = path.join(xdg, 'agy-fleet-pi-rpc', 'daemon.sock');
     if (Buffer.byteLength(candidate, 'utf8') <= 100) {
       return candidate;
     }
   }
-  return `/tmp/gbstack-pi-rpc-${process.getuid()}/daemon.sock`;
+  return `/tmp/agy-fleet-pi-rpc-${process.getuid()}/daemon.sock`;
 }
 
 export function ensureSecureSockDir(sockDir) {
@@ -96,7 +96,7 @@ export function startDaemon(sockPath = resolveSocketPath()) {
   const startedAt = Date.now();
   const daemonIdleTtlMs = Math.max(
     50,
-    Number(process.env.GBSTACK_PI_DAEMON_IDLE_TTL_MS) || DEFAULT_DAEMON_IDLE_TTL_MS
+    Number(process.env.AGY_FLEET_PI_DAEMON_IDLE_TTL_MS) || DEFAULT_DAEMON_IDLE_TTL_MS
   );
 
   process.umask(0o077);

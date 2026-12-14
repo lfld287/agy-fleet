@@ -1,4 +1,4 @@
-"""Resolve GBStack roles, review groups, and CLI configurations from local config."""
+"""Resolve AGY Fleet roles, review groups, and CLI configurations from local config."""
 
 from __future__ import annotations
 
@@ -133,7 +133,7 @@ def project_config_dir(cwd):
             0,
         )
         for directory in ancestors[:git_depth + 1]:
-            candidate = directory / ".agents" / "gbstack"
+            candidate = directory / ".agents" / "agy-fleet"
             if any(os.path.lexists(candidate / item) for item in ("roles.json", "agents")):
                 return candidate
     except (OSError, ValueError, RuntimeError) as error:
@@ -152,13 +152,13 @@ def config_path(layer, value):
 def config_locations(args):
     default = args.default_config
     if default is None:
-        default = os.environ.get("GBSTACK_DEFAULT_CONFIG", PLUGIN_ROOT / "config" / "roles.default.json")
+        default = os.environ.get("AGY_FLEET_DEFAULT_CONFIG", PLUGIN_ROOT / "config" / "roles.default.json")
     user = args.user_config_dir
     if user is None:
-        user = os.environ.get("GBSTACK_USER_CONFIG_DIR", "~/.gemini/config/gbstack")
+        user = os.environ.get("AGY_FLEET_USER_CONFIG_DIR", "~/.gemini/config/agy-fleet")
     project = args.project_config_dir
     if project is None:
-        project = os.environ.get("GBSTACK_PROJECT_CONFIG_DIR")
+        project = os.environ.get("AGY_FLEET_PROJECT_CONFIG_DIR")
     directories = dict.fromkeys(LAYERS)
     directories["default"] = PLUGIN_ROOT
     for layer, value, disabled in [
@@ -190,7 +190,7 @@ class Resolver:
     def __init__(self, args):
         self.allow_project_cli = bool(
             getattr(args, "allow_project_cli", False)
-            or os.environ.get("GBSTACK_ALLOW_PROJECT_CLI") == "1"
+            or os.environ.get("AGY_FLEET_ALLOW_PROJECT_CLI") == "1"
         )
         default_file, self.directories = config_locations(args)
         self.default_source = ("default", default_file)
@@ -250,7 +250,7 @@ class Resolver:
                 raise ConfigError(
                     source,
                     field,
-                    "slots.coordinator was removed; gbstack no longer configures coordinator",
+                    "slots.coordinator was removed; agy-fleet no longer configures coordinator",
                 )
             if len(path) == 2 and path[0] == "roles" and key == "codex":
                 raise ConfigError(

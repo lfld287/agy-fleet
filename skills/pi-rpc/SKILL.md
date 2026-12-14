@@ -12,8 +12,8 @@ disable-model-invocation: true
 ## 一、架构原理与生命周期
 
 - **Swarm 标准接入**：在 `roles.json` 中配置 `mode: "cli"` 与 `"binary": "{pluginRoot}/scripts/pi-rpc-ctl.sh"`。Swarm `worker` / `reviewer` 通过 `scripts/run-cli.sh` + `run_command(WaitMsBeforeAsync: 500)` 后台运行；`pi-rpc-ctl.sh` 默认阻塞等待直至 `agent_settled` 后退出，由系统自动唤醒外层代理。
-- **自动懒启动与并发防双起**：仅 `run` 与 `daemon start` 触发懒启动；CLI 通过原子锁目录 `${sockDir}/daemon.lock.d` 防并发双起，并自动清理死进程的僵尸 socket。默认 socket 路径按 `GBSTACK_PI_RPC_SOCK` -> `$XDG_RUNTIME_DIR/gbstack-pi-rpc/daemon.sock`（长度 `<= 100`）-> `/tmp/gbstack-pi-rpc-<uid>/daemon.sock` 解析，目录权限 `0700`、socket 权限 `0600`。
-- **30 分钟空闲退出**：单会话沿用 `GBSTACK_PI_IDLE_TTL_MS`（默认 30 分钟）自动回收；当无活跃会话、无挂起 spawn 且无活跃客户端连接满 `GBSTACK_PI_DAEMON_IDLE_TTL_MS`（默认 30 分钟）时，daemon 优雅清理 `daemon.sock` / `daemon.pid` 并退出。
+- **自动懒启动与并发防双起**：仅 `run` 与 `daemon start` 触发懒启动；CLI 通过原子锁目录 `${sockDir}/daemon.lock.d` 防并发双起，并自动清理死进程的僵尸 socket。默认 socket 路径按 `AGY_FLEET_PI_RPC_SOCK` -> `$XDG_RUNTIME_DIR/agy-fleet-pi-rpc/daemon.sock`（长度 `<= 100`）-> `/tmp/agy-fleet-pi-rpc-<uid>/daemon.sock` 解析，目录权限 `0700`、socket 权限 `0600`。
+- **30 分钟空闲退出**：单会话沿用 `AGY_FLEET_PI_IDLE_TTL_MS`（默认 30 分钟）自动回收；当无活跃会话、无挂起 spawn 且无活跃客户端连接满 `AGY_FLEET_PI_DAEMON_IDLE_TTL_MS`（默认 30 分钟）时，daemon 优雅清理 `daemon.sock` / `daemon.pid` 并退出。
 - **断连自动停写与信号取消**：`run` 默认开启 `abort_on_disconnect: true`（仅显式 `--wait-ms` 提前返回模式关闭）。当 `pi-rpc-ctl` 收到 `SIGTERM` / `SIGINT`（含 `run-cli.sh` 超时按进程组发送的终止信号）或 UDS 连接断开时，CLI 转发 `abort`（3 秒内等 `agent_settled`），daemon 亦会在 UDS `close` 时立即中止对应会话，确保 `pi` 立刻停写且不留孤儿写。
 
 ## 二、CLI 子命令（`scripts/pi-rpc-ctl.sh`）

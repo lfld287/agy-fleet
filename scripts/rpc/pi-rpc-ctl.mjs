@@ -228,7 +228,7 @@ async function ensureDaemonRunning(sockPath) {
 
     tryCleanupZombieSocket(sockPath, pidPath);
 
-    const logPath = process.env.GBSTACK_PI_DAEMON_LOG || process.env.GBSTACK_PI_MCP_LOG || path.join(sockDir, 'daemon.log');
+    const logPath = process.env.AGY_FLEET_PI_DAEMON_LOG || path.join(sockDir, 'daemon.log');
     const logFd = openSync(logPath, 'a', 0o600);
     try {
       const child = spawn(process.execPath, [DAEMON_PATH, '--socket', sockPath], {

@@ -37,11 +37,11 @@ pick_latest_node() {
 
 NODE_BIN=""
 
-if [ -n "${GBSTACK_NODE_BIN:-}" ]; then
-  if check_node "$GBSTACK_NODE_BIN"; then
-    NODE_BIN="$GBSTACK_NODE_BIN"
+if [ -n "${AGY_FLEET_NODE_BIN:-}" ]; then
+  if check_node "$AGY_FLEET_NODE_BIN"; then
+    NODE_BIN="$AGY_FLEET_NODE_BIN"
   else
-    printf 'Error: GBSTACK_NODE_BIN is not a valid Node.js >= 18 executable: %s\n' "$GBSTACK_NODE_BIN" >&2
+    printf 'Error: AGY_FLEET_NODE_BIN is not a valid Node.js >= 18 executable: %s\n' "$AGY_FLEET_NODE_BIN" >&2
     exit 127
   fi
 fi

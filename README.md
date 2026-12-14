@@ -1,6 +1,6 @@
-# GBStack
+# AGY Fleet
 
-GBStack is a portable agy plugin. It combines on-demand Swarm Coordinator
+AGY Fleet is a portable agy plugin. It combines on-demand Swarm Coordinator
 rules, the `subagent-first` coordination workflow, four specialized agent
 prompts (`scout`, `plan`, `worker`, `reviewer`), 8 on-demand playbooks, 12
 standalone engineering skills, a built-in persistent `pi-rpc` daemon and CLI,
@@ -10,7 +10,7 @@ starts when you invoke `/swarm` or resume an active Swarm.
 ## Install and migrate
 
 If either predecessor is installed, disable it with agy before installing
-GBStack to avoid duplicate rules, skills, and agents. You can also uninstall it
+AGY Fleet to avoid duplicate rules, skills, and agents. You can also uninstall it
 with `agy plugin uninstall <name>`.
 
 ```sh
@@ -21,18 +21,18 @@ agy plugin disable subagent-roles
 Install the plugin from its GitHub repository (preferred).
 
 ```sh
-agy plugin install https://github.com/lfld287/gbstack
+agy plugin install https://github.com/lfld287/agy-fleet
 ```
 
 You can also install the plugin from its local directory.
 
 ```sh
-agy plugin install /path/to/gbstack
+agy plugin install /path/to/agy-fleet
 ```
 
 ## Architecture (Schema v2)
 
-GBStack Schema v2 (`"schemaVersion": 2`, v1 is no longer supported) removes all
+AGY Fleet Schema v2 (`"schemaVersion": 2`, v1 is no longer supported) removes all
 CLI-specific hardcoding. Every role runs in `"native"` or `"cli"` mode:
 
 - **`mode: "native"`**: Runs directly on a native host model (`native.model`).
@@ -44,17 +44,17 @@ CLI-specific hardcoding. Every role runs in `"native"` or `"cli"` mode:
 
 ### Role configuration and 3-layer merge
 
-GBStack merges three layers in order of increasing priority:
+AGY Fleet merges three layers in order of increasing priority:
 
 1. Plugin defaults in [`config/roles.default.json`](config/roles.default.json)
-2. User overrides in `${GBSTACK_USER_CONFIG_DIR:-$HOME/.gemini/config/gbstack}/roles.json`
-3. Project overrides in `<repo>/.agents/gbstack/roles.json`
+2. User overrides in `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`
+3. Project overrides in `<repo>/.agents/agy-fleet/roles.json`
 
 Relative `prompt` names resolve under `agents/` in those same layer
 directories (project -> user -> plugin root).
 
 **Project-layer `cli` security boundary:** By default, project-level
-`<repo>/.agents/gbstack/roles.json` is forbidden from defining or overriding any
+`<repo>/.agents/agy-fleet/roles.json` is forbidden from defining or overriding any
 non-`null` `roles.*.cli` block (preventing untrusted repositories from
 injecting arbitrary shell commands or overriding controlled tool settings); only
 the plugin default and user layers are trusted for `cli` definitions. Project
@@ -62,7 +62,7 @@ overrides may still change `mode` (switching between default/user-defined
 `native` and `cli`), `native`, `prompt`, `reviews`, `slots`, or set
 `"cli": null`. To explicitly allow project-level `roles.*.cli`, pass
 `--allow-project-cli` to `resolve-roles.sh` / `preflight-cli.sh` / `run-cli.sh`
-or set `GBSTACK_ALLOW_PROJECT_CLI=1`. This opt-in also applies to project-level
+or set `AGY_FLEET_ALLOW_PROJECT_CLI=1`. This opt-in also applies to project-level
 `rework` and `fallback` overrides.
 
 **Built-in slots:**
@@ -102,7 +102,7 @@ to Swarm and other dispatch that uses `resolve-roles.sh`.
 
 ## Persistent `pi-rpc` Daemon & CLI (`scripts/pi-rpc-ctl.sh`)
 
-GBStack bundles a local persistent `pi --mode rpc` UDS daemon
+AGY Fleet bundles a local persistent `pi --mode rpc` UDS daemon
 ([`scripts/rpc/pi-rpc-daemon.mjs`](scripts/rpc/pi-rpc-daemon.mjs)) and a
 lightweight CLI client ([`scripts/rpc/pi-rpc-ctl.mjs`](scripts/rpc/pi-rpc-ctl.mjs))
 wrapped by [`scripts/pi-rpc-ctl.sh`](scripts/pi-rpc-ctl.sh). `pi-rpc-ctl.sh`
@@ -125,7 +125,7 @@ Homebrew, and npm-global installations.
 - **Disconnect/timeout auto-abort & 30m idle exit**: Disconnecting the client
   socket or sending `SIGTERM`/`SIGINT` aborts the active `pi` run immediately
   (no orphaned writes). Unused sessions and the idle daemon exit cleanly after
-  30 minutes (`GBSTACK_PI_IDLE_TTL_MS`, `GBSTACK_PI_DAEMON_IDLE_TTL_MS`).
+  30 minutes (`AGY_FLEET_PI_IDLE_TTL_MS`, `AGY_FLEET_PI_DAEMON_IDLE_TTL_MS`).
 - **Safety guards**: Writable runs enforce the 3-key `baseline`
   (`gitCleanHead`, `fileSha1`, `plannedNew`) and allow at most
   one active writable session per `cwd` (use separate git worktrees for
@@ -134,7 +134,7 @@ Homebrew, and npm-global installations.
 
 ### Using `pi-rpc-ctl.sh` for `worker` and `reviewer-pi`
 
-Add this snippet to `${GBSTACK_USER_CONFIG_DIR:-$HOME/.gemini/config/gbstack}/roles.json`:
+Add this snippet to `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`:
 
 ```json
 {
@@ -361,7 +361,7 @@ trims oversized output, and emits a trailing machine-readable block
 Coordinator verifies actual workspace changes with `git status` / `git diff`):
 
 ```text
---- GBSTACK_CLI_RESULT_JSON ---
+--- AGY_FLEET_CLI_RESULT_JSON ---
 {"role":"worker","binary":"codex","profile":"rework","effectiveProfile":"default","provider":"openai","exitCode":0,"timedOut":false,"durationMs":1234,"emptyOutput":false,"workdir":"..."}
 ```
 
@@ -385,18 +385,18 @@ Exit codes:
 - `5`: `readonly` role produced empty output (`emptyOutput`; must mark `未审完:`)
 - `124`: Timed out (process group terminated)
 - `127`: Executable not found
-- `128+N`: Terminated by an external signal (`SIGTERM`/`SIGINT`); process group is cleaned up and `run-cli.sh` exits immediately without necessarily printing `GBSTACK_CLI_RESULT_JSON`
+- `128+N`: Terminated by an external signal (`SIGTERM`/`SIGINT`); process group is cleaned up and `run-cli.sh` exits immediately without necessarily printing `AGY_FLEET_CLI_RESULT_JSON`
 
 ## Copy-paste `roles.json` snippets
 
-Add any of the following snippets to `${GBSTACK_USER_CONFIG_DIR:-$HOME/.gemini/config/gbstack}/roles.json`
-or `<repo>/.agents/gbstack/roles.json` (`"schemaVersion": 2`; note that
+Add any of the following snippets to `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`
+or `<repo>/.agents/agy-fleet/roles.json` (`"schemaVersion": 2`; note that
 project-level `roles.*.cli` definitions require `--allow-project-cli` or
-`GBSTACK_ALLOW_PROJECT_CLI=1`).
+`AGY_FLEET_ALLOW_PROJECT_CLI=1`).
 
 > **Note on `cli.provider`:** Always set `cli.provider` to the underlying
 > model provider (such as `"anthropic"` for Claude models or `"openai"` for GPT
-> models), **not** the CLI tool name (`"pi"`, `"omp"`, etc.), because GBStack
+> models), **not** the CLI tool name (`"pi"`, `"omp"`, etc.), because AGY Fleet
 > uses `cli.provider` to count distinct providers in heterogeneous reviews.
 
 ### Codex (`codex exec`)
@@ -701,7 +701,7 @@ recovery (`ketchup`), course correction (`correct`), requirements refinement
 ## Verification
 
 ```sh
-agy plugin validate --strict /path/to/gbstack
+agy plugin validate --strict /path/to/agy-fleet
 node --test tests/test_pi_rpc_daemon.mjs
 python3 -B -m unittest discover -s tests -v
 ```
@@ -709,7 +709,7 @@ python3 -B -m unittest discover -s tests -v
 ## Directory structure
 
 ```text
-gbstack/
+agy-fleet/
 ├── .gitignore
 ├── plugin.json
 ├── README.md
@@ -782,7 +782,7 @@ gbstack/
 
 ## Optional external enhancements
 
-For explicit Orca requests, GBStack uses `orchestration` for dispatch and
+For explicit Orca requests, AGY Fleet uses `orchestration` for dispatch and
 `orca-cli` for worktrees, terminals, or one-way handoffs when the relevant
 skill is installed. Otherwise it follows the usual workflow for the request.
 It uses `long-answer-html` to format final reports when installed and replies

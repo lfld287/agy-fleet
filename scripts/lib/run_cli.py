@@ -1,4 +1,4 @@
-"""Deterministic CLI preflight and runner for GBStack schemaVersion 2 roles."""
+"""Deterministic CLI preflight and runner for AGY Fleet schemaVersion 2 roles."""
 
 import argparse
 import hashlib
@@ -18,7 +18,7 @@ if str(SCRIPT_LIB_DIR) not in sys.path:
 import resolve_roles  # noqa: E402
 
 
-RESULT_MARKER = "--- GBSTACK_CLI_RESULT_JSON ---"
+RESULT_MARKER = "--- AGY_FLEET_CLI_RESULT_JSON ---"
 DEFAULT_MAX_OUTPUT_BYTES = 65536
 CLI_PROFILES = ("default", *resolve_roles.CLI_VARIANTS)
 
