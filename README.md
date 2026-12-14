@@ -3,8 +3,8 @@
 AGY Fleet is a portable agy plugin. It combines on-demand Swarm Coordinator
 rules, the `subagent-first` coordination workflow, four specialized agent
 prompts (`scout`, `plan`, `worker`, `reviewer`), 8 on-demand playbooks, 12
-standalone engineering skills, a built-in persistent `pi-rpc` daemon and CLI,
-and Schema v2 dynamic `native` / `cli` role execution. Swarm coordination
+standalone engineering skills, and Schema v2 dynamic `native` / `cli` role
+execution. Swarm coordination
 starts when you invoke `/swarm` or resume an active Swarm.
 
 ## Install and migrate
@@ -100,110 +100,6 @@ In single-agent mode, the host's `invoke_subagent` discovery is limited to the
 plugin's static `agents/*.md` files. Custom roles in `roles.json` are available
 to Swarm and other dispatch that uses `resolve-roles.sh`.
 
-## Persistent `pi-rpc` Daemon & CLI (`scripts/pi-rpc-ctl.sh`)
-
-AGY Fleet bundles a local persistent `pi --mode rpc` UDS daemon
-([`scripts/rpc/pi-rpc-daemon.mjs`](scripts/rpc/pi-rpc-daemon.mjs)) and a
-lightweight CLI client ([`scripts/rpc/pi-rpc-ctl.mjs`](scripts/rpc/pi-rpc-ctl.mjs))
-wrapped by [`scripts/pi-rpc-ctl.sh`](scripts/pi-rpc-ctl.sh). `pi-rpc-ctl.sh`
-automatically discovers `node` (>= 18) and `pi` across `PATH`, nvm, fnm, volta,
-Homebrew, and npm-global installations.
-
-- **Standard `mode: "cli"` integration**: Configure roles with
-  `"binary": "{pluginRoot}/scripts/pi-rpc-ctl.sh"` and run via
-  `scripts/run-cli.sh` (with `WaitMsBeforeAsync: 500` in Swarm drivers). `run`
-  lazily starts the daemon using an atomic lock directory, blocks until
-  `agent_settled`, prints the reply text to `stdout`, and emits
-  `[pi-rpc] session_id=<id> status=<status> duration_ms=<ms> tools=<n>` on
-  `stderr`.
-- **Hot session reuse & safe idle recycling**: Pass `--session-id <ID>` (via
-  `sessionArgs`) on rework rounds to reuse the warm `pi` process and hit prompt
-  caches. Omit `--session-id` (or pass `--new-session` via `newSessionArgs`)
-  for a new independent task—if an idle writable session already exists for that
-  `cwd` with the same model, the daemon resets it with `new_session` and
-  rotates its `session_id` so contexts never leak across tasks.
-- **Disconnect/timeout auto-abort & 30m idle exit**: Disconnecting the client
-  socket or sending `SIGTERM`/`SIGINT` aborts the active `pi` run immediately
-  (no orphaned writes). Unused sessions and the idle daemon exit cleanly after
-  30 minutes (`AGY_FLEET_PI_IDLE_TTL_MS`, `AGY_FLEET_PI_DAEMON_IDLE_TTL_MS`).
-- **Safety guards**: Writable runs enforce the 3-key `baseline`
-  (`gitCleanHead`, `fileSha1`, `plannedNew`) and allow at most
-  one active writable session per `cwd` (use separate git worktrees for
-  parallel writes); read-only runs pass `--readonly` to restrict `pi` to
-  `read,grep,find,ls`.
-
-### Using `pi-rpc-ctl.sh` for `worker` and `reviewer-pi`
-
-Add this snippet to `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`:
-
-```json
-{
-  "schemaVersion": 2,
-  "roles": {
-    "worker": {
-      "mode": "cli",
-      "cli": {
-        "provider": "openai",
-        "binary": "{pluginRoot}/scripts/pi-rpc-ctl.sh",
-        "fallbackBinaries": [],
-        "args": ["run", "--cwd", "{workdir}", "--thinking", "medium"],
-        "nonGitArgs": [],
-        "extraDirArgs": [],
-        "sessionArgs": ["--session-id", "{session_id}"],
-        "newSessionArgs": ["--new-session"],
-        "promptInput": "stdin",
-        "stdinArg": null,
-        "preflight": {
-          "command": ["{binary}", "preflight"],
-          "outputContains": "Preflight OK",
-          "timeoutSeconds": 15
-        },
-        "outerModel": "gemini-4-hydrogen-low",
-        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-        "fallbackToNativeOnPreflightFail": true,
-        "fallbackToNativeOnTransientFailure": true,
-        "rework": {
-          "args": ["run", "--cwd", "{workdir}", "--thinking", "high"]
-        }
-      }
-    },
-    "reviewer-pi": {
-      "prompt": "reviewer.md",
-      "readonly": true,
-      "workspace": "inherit",
-      "mode": "cli",
-      "cli": {
-        "provider": "openai",
-        "binary": "{pluginRoot}/scripts/pi-rpc-ctl.sh",
-        "fallbackBinaries": [],
-        "args": [
-          "run",
-          "--cwd", "{workdir}",
-          "--readonly",
-          "--model", "openai-codex/gpt-6.2-astra",
-          "--thinking", "high"
-        ],
-        "nonGitArgs": [],
-        "extraDirArgs": [],
-        "sessionArgs": ["--session-id", "{session_id}"],
-        "newSessionArgs": ["--new-session"],
-        "promptInput": "stdin",
-        "stdinArg": null,
-        "preflight": {
-          "command": ["{binary}", "preflight"],
-          "outputContains": "Preflight OK",
-          "timeoutSeconds": 15
-        },
-        "outerModel": "gemini-4-hydrogen-low",
-        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-        "fallbackToNativeOnPreflightFail": false,
-        "fallbackToNativeOnTransientFailure": false
-      }
-    }
-  }
-}
-```
-
 ## Dynamic CLI configuration (`roles.*.cli`)
 
 A role with `"mode": "cli"` defines its behavior under `roles.<id>.cli`:
@@ -216,8 +112,6 @@ A role with `"mode": "cli"` defines its behavior under `roles.<id>.cli`:
 | `args` | Base CLI arguments; supports `{workdir}`, `{binary}`, and `{pluginRoot}` placeholders |
 | `nonGitArgs` | Extra arguments appended automatically when `--cwd` is outside a Git worktree |
 | `extraDirArgs` | Argument template per `--add-dir`; supports `{dir}` placeholder |
-| `sessionArgs` | Optional argument template appended when `run-cli.sh --session-id <ID>` is passed; supports `{session_id}` placeholder |
-| `newSessionArgs` | Optional arguments appended when `run-cli.sh --new-session` is passed |
 | `promptInput` | `"stdin"` or `"arg"` |
 | `stdinArg` | Optional flag/token appended when `promptInput` is `"stdin"` (e.g., `"-"`) |
 | `promptPrefixArgs` | Arguments placed immediately before the prompt argument when `promptInput` is `"arg"` |
@@ -238,22 +132,22 @@ also uses the base CLI when rework is requested. A missing or `null`
 `cli.fallback` means there is no CLI-level fallback.
 
 `rework` and `fallback` accept only `provider`, `binary`, `fallbackBinaries`,
-`args`, `nonGitArgs`, `extraDirArgs`, `sessionArgs`, `newSessionArgs`,
-`promptInput`, `stdinArg`, `promptPrefixArgs`, `env`, `timeoutSeconds`,
-`preflight`, `outerModel`, and `outerLowQuotaFallback`.
+`args`, `nonGitArgs`, `extraDirArgs`, `promptInput`, `stdinArg`,
+`promptPrefixArgs`, `env`, `timeoutSeconds`, `preflight`, `outerModel`, and
+`outerLowQuotaFallback`.
 `fallbackToNativeOnPreflightFail` and `fallbackToNativeOnTransientFailure`
 belong on the base `cli` only.
 
 - **Same binary** (omitted `binary` or the same value as the base): omitted
   fields inherit from the base. An explicit list replaces the entire list
-  (`args`, `fallbackBinaries`, `nonGitArgs`, `extraDirArgs`, `sessionArgs`,
-  `newSessionArgs`, `promptPrefixArgs`); `null` clears it to `[]`. An `env`
+  (`args`, `fallbackBinaries`, `nonGitArgs`, `extraDirArgs`,
+  `promptPrefixArgs`); `null` clears it to `[]`. An `env`
   object merges into the base environment, with overrides winning; `env: null`
   clears the configured map to `{}`. A `preflight` object replaces the entire
   check; `preflight: null` clears it.
 - **Different binary:** start with empty `fallbackBinaries`, `args`,
-  `nonGitArgs`, `extraDirArgs`, `sessionArgs`, `newSessionArgs`,
-  `promptPrefixArgs`, and `env`, and no `stdinArg` or `preflight`. Only
+  `nonGitArgs`, `extraDirArgs`, `promptPrefixArgs`, and `env`, and no `stdinArg`
+  or `preflight`. Only
   `provider`, `promptInput`, `timeoutSeconds`, `outerModel`, and
   `outerLowQuotaFallback` inherit. Set `provider` explicitly if the new command
   uses a different model provider.
@@ -342,7 +236,6 @@ scripts/run-cli.sh \
   --role '<ROLE_ID>' \
   --cwd '<WORKDIR>' \
   [--profile {default,rework,fallback}] \
-  [--session-id '<ID>' | --new-session] \
   [--add-dir '<DIR>' ...] \
   [--timeout <SEC>] \
   [--baseline-json '<JSON>']
@@ -688,21 +581,19 @@ Swarm work to one of eight [on-demand playbooks](skills/subagent-first/playbooks
 Read the matching playbook before breaking down the work or writing briefs. If
 none applies, follow the standard `subagent-first` workflow.
 
-Thirteen engineering skills (all configured with `disable-model-invocation: true`
+Twelve engineering skills (all configured with `disable-model-invocation: true`
 so they do not auto-trigger in normal conversations; loaded via `subagent-first`
 inside `/swarm` or invoked explicitly via `/<skill>`) cover review-fix-review
 convergence loops (`polish`), code tracing (`how`), design history (`why`),
 system explanation (`teach`), architecture (`architect`), change impact
 (`blast-radius`), design critique (`interrogate`), editing (`unslop`), context
 recovery (`ketchup`), course correction (`correct`), requirements refinement
-(`sharpen`), multi-provider iterative review (`council`), and persistent
-`pi --mode rpc` daemon and CLI driving (`pi-rpc`).
+(`sharpen`), and multi-provider iterative review (`council`).
 
 ## Verification
 
 ```sh
 agy plugin validate --strict /path/to/agy-fleet
-node --test tests/test_pi_rpc_daemon.mjs
 python3 -B -m unittest discover -s tests -v
 ```
 
@@ -726,13 +617,6 @@ agy-fleet/
 │   ├── lib/
 │   │   ├── resolve_roles.py
 │   │   └── run_cli.py
-│   ├── rpc/
-│   │   ├── pi-rpc-ctl.mjs
-│   │   ├── pi-rpc-daemon.mjs
-│   │   ├── protocol.mjs
-│   │   ├── session-pool.mjs
-│   │   └── workspace-guard.mjs
-│   ├── pi-rpc-ctl.sh
 │   ├── preflight-cli.sh
 │   ├── resolve-roles.sh
 │   └── run-cli.sh
@@ -750,8 +634,6 @@ agy-fleet/
 │   ├── interrogate/
 │   │   └── SKILL.md
 │   ├── ketchup/
-│   │   └── SKILL.md
-│   ├── pi-rpc/
 │   │   └── SKILL.md
 │   ├── polish/
 │   │   └── SKILL.md
@@ -776,7 +658,6 @@ agy-fleet/
 │       └── SKILL.md
 └── tests/
     ├── test_cli_runner.py
-    ├── test_pi_rpc_daemon.mjs
     └── test_resolve_roles.py
 ```
 

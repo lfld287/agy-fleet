@@ -13,7 +13,7 @@ tools: [read_file, run_command, manage_task]
 
 ## CLI mode
 
-- Read `ROLE_ID`, `PLUGIN_ROOT`, `WORKDIR` (`pwd` in `share` / `branch`, or the brief's target directory), optional `CLI_PROFILE` (`default` | `rework` | `fallback`, default `default`), optional `SESSION_ID` / `--new-session`, and optional `--timeout <SEC>` from the brief. Pass the requested profile to the runner; pass `--session-id "$SESSION_ID"` for hot-session follow-up review rounds when provided, or `--new-session` if explicitly requested. The outer driver checks inputs read-only and relays findings and evidence faithfully, without substituting its own review.
+- Read `ROLE_ID`, `PLUGIN_ROOT`, `WORKDIR` (`pwd` in `share` / `branch`, or the brief's target directory), optional `CLI_PROFILE` (`default` | `rework` | `fallback`, default `default`), and optional `--timeout <SEC>` from the brief. Pass the requested profile to the runner. The outer driver checks inputs read-only and relays findings and evidence faithfully, without substituting its own review.
 - Send exact scope, files or diff baseline, read-only and Git rules, and output requirements via the stdin pipe below. Tell the inner CLI to verify failure paths and runtime evidence, weigh fix benefits against added complexity and maintenance cost, and omit overdefensive suggestions. Shell-quote the prompt to preserve its literal contents. Use the stdin pipe to avoid temporary files that Bash 3.2 and other shells can create for heredocs. No temp files or bypassing `run-cli.sh`.
 
 ```sh
@@ -27,13 +27,11 @@ printf '%s\n' '<SELF_CONTAINED_REVIEW_PROMPT>' |
     --role "$ROLE_ID" \
     --cwd "$WORKDIR" \
     [--profile "$CLI_PROFILE"] \
-    [--session-id '<SESSION_ID>' | --new-session] \
     [--timeout <SEC>]
 ```
 
 - Use `WaitMsBeforeAsync: 500`. If backgrounded, end the turn and await completion notification without polling `manage_task` or calling `swarm_wait`.
 - `run-cli.sh` relies on the inner CLI's read-only tool/sandbox restrictions and checks empty output automatically, printing `--- AGY_FLEET_CLI_RESULT_JSON ---` followed by a single-line JSON summary (`role`, `binary`, `profile`, `effectiveProfile`, `provider`, `exitCode`, `timedOut`, `durationMs`, `emptyOutput`, `workdir`).
-- If `stderr` outputs `[pi-rpc] session_id=...`, include that `session_id` in your `@coordinator [done]` report so follow-up review rounds can reuse the hot session.
 - On failure (any non-zero exit), timeout, or empty output, MUST mark `未审完:` and report the exit code, output, and verbatim `AGY_FLEET_CLI_RESULT_JSON` (if emitted), including `profile`, `effectiveProfile`, and `provider`. Never retry or silently switch profiles, including to `--profile fallback`; only the Coordinator can authorize a retry or profile change.
 
 ## Output

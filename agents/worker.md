@@ -17,7 +17,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task]
 
 ## CLI mode
 
-- Read `ROLE_ID`, `PLUGIN_ROOT`, optional `CLI_PROFILE` (`default` | `rework` | `fallback`), optional `SESSION_ID` / `--new-session`, optional `--baseline-json`, `--timeout <SEC>`, and `--add-dir` paths from the brief. Pass the requested profile to the runner; if the marker is omitted, use `default`. Pass `--session-id "$SESSION_ID"` for hot-session rework reuse when `SESSION_ID` is provided, or `--new-session` if explicitly requested.
+- Read `ROLE_ID`, `PLUGIN_ROOT`, optional `CLI_PROFILE` (`default` | `rework` | `fallback`), optional `--baseline-json`, `--timeout <SEC>`, and `--add-dir` paths from the brief. Pass the requested profile to the runner; if the marker is omitted, use `default`.
 - `--baseline-json` only accepts the three schema keys `gitCleanHead` (string SHA), `fileSha1` (map of relative path to SHA-1), and `plannedNew` (list of relative paths). Unknown keys are rejected by `run-cli.sh` with exit code `2` without starting the inner CLI.
 - Run `pwd` in `share` / `branch` to get `WORKDIR`; otherwise use the narrowest authorized directory from the brief.
 - Do NOT read the repo, run Docker, run `--help`, edit files, finish partial work, or re-run assigned verification tests in the outer driver before or after `run-cli.sh`. Pre-write baseline verification is performed by `run-cli.sh --baseline-json`; only `run-cli.sh` executes the configured inner CLI and verification.
@@ -33,7 +33,6 @@ WORKDIR="$(pwd)" # or brief's authorized directory when not in share/branch
   --role "$ROLE_ID" \
   --cwd "$WORKDIR" \
   [--profile "$CLI_PROFILE"] \
-  [--session-id '<SESSION_ID>' | --new-session] \
   [--add-dir '<AUTHORIZED_EXTRA_DIR>'] \
   [--timeout <SEC>] \
   [--baseline-json '<BASELINE_JSON>'] <<'CLI_PROMPT_EOF'
@@ -43,7 +42,7 @@ CLI_PROMPT_EOF
 
 - Use `WaitMsBeforeAsync: 500`. If backgrounded, end the turn and await completion notification without polling `manage_task` or calling `swarm_wait`.
 - `run-cli.sh` handles binary resolution, pre-write baseline verification, Git/non-Git argument injection, timeout kill, and prints `--- AGY_FLEET_CLI_RESULT_JSON ---` followed by a single-line JSON summary (`role`, `binary`, `profile`, `effectiveProfile`, `provider`, `exitCode`, `timedOut`, `durationMs`, `emptyOutput`, `workdir`).
-- On completion, pass through the diff, exact verification commands/results, and the `AGY_FLEET_CLI_RESULT_JSON` summary faithfully. If `stderr` outputs `[pi-rpc] session_id=...`, include that `session_id` in your `@coordinator [done]` report so rework can reuse the hot session. On non-zero exit (`1`, `2`, `3`, `124`, `127`, `128+N`, etc.), timeout, or baseline mismatch, report the exact exit code, verbatim error, `AGY_FLEET_CLI_RESULT_JSON` (if emitted), and any observed workspace changes (`git status` / `git diff`). Never retry or switch profiles on your own, including silently switching to `--profile fallback`; only the Coordinator can authorize a retry or profile change.
+- On completion, pass through the diff, exact verification commands/results, and the `AGY_FLEET_CLI_RESULT_JSON` summary faithfully. On non-zero exit (`1`, `2`, `3`, `124`, `127`, `128+N`, etc.), timeout, or baseline mismatch, report the exact exit code, verbatim error, `AGY_FLEET_CLI_RESULT_JSON` (if emitted), and any observed workspace changes (`git status` / `git diff`). Never retry or switch profiles on your own, including silently switching to `--profile fallback`; only the Coordinator can authorize a retry or profile change.
 
 ## Output
 

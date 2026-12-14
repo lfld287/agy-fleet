@@ -2,7 +2,7 @@
   "name": "agy-fleet",
   "version": "1.1.0",
   "displayName": "AGY Fleet",
-  "description": "On-demand Swarm Coordinator rules, the subagent-first workflow with 8 on-demand playbooks, 13 Swarm-scoped engineering skills (disabled for normal-chat auto-invocation), four specialized roles (scout, plan, worker, reviewer), a built-in persistent pi-rpc daemon and CLI, and Schema v2 native/cli role configuration with unified preflight and runner scripts.",
+  "description": "On-demand Swarm Coordinator rules, the subagent-first workflow with 8 on-demand playbooks, 12 Swarm-scoped engineering skills (disabled for normal-chat auto-invocation), four specialized roles (scout, plan, worker, reviewer), and Schema v2 native/cli role configuration with unified preflight and runner scripts.",
   "homepage": "https://github.com/lfld287/agy-fleet",
   "repository": "https://github.com/lfld287/agy-fleet"
 }

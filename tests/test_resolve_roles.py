@@ -208,8 +208,6 @@ class ResolveRolesTest(unittest.TestCase):
                     promptPrefixArgs=["-p"],
                     args=["--print", "--cwd", "{workdir}"],
                     extraDirArgs=["--add-dir", "{dir}"],
-                    sessionArgs=["--session-id", "{session_id}"],
-                    newSessionArgs=["--new-session"],
                     env={"PI_TELEMETRY": "0"},
                 ),
                 "omp-worker": custom_cli_role(
@@ -235,8 +233,6 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertTrue(pi_role["requiresCliPreflight"])
         self.assertEqual(pi_role["cli"]["fallbackBinaries"], [])
         self.assertEqual(pi_role["cli"]["nonGitArgs"], [])
-        self.assertEqual(pi_role["cli"]["sessionArgs"], ["--session-id", "{session_id}"])
-        self.assertEqual(pi_role["cli"]["newSessionArgs"], ["--new-session"])
         self.assertEqual(pi_role["cli"]["promptPrefixArgs"], ["-p"])
         self.assertEqual(pi_role["cli"]["env"], {"PI_TELEMETRY": "0"})
         self.assertEqual(pi_role["cli"]["timeoutSeconds"], 600)
@@ -245,8 +241,6 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertFalse(pi_role["cli"]["fallbackToNativeOnTransientFailure"])
 
         omp_role = self.success(*options, "role", "omp-worker")
-        self.assertEqual(omp_role["cli"]["sessionArgs"], [])
-        self.assertEqual(omp_role["cli"]["newSessionArgs"], [])
         self.assertEqual(omp_role["cli"]["timeoutSeconds"], 120)
         self.assertEqual(omp_role["cli"]["preflight"], {
             "command": ["{binary}", "--version"],
@@ -539,10 +533,6 @@ class ResolveRolesTest(unittest.TestCase):
             (self.role("worker", cli={"promptInput": "arg"}), "$.roles.worker.cli.stdinArg"),
             (self.role("worker", cli={"promptPrefixArgs": ["-p"]}), "$.roles.worker.cli.promptPrefixArgs"),
             (self.role("worker", cli={"fallbackBinaries": [""]}), "$.roles.worker.cli.fallbackBinaries[0]"),
-            (self.role("worker", cli={"sessionArgs": [""]}), "$.roles.worker.cli.sessionArgs[0]"),
-            (self.role("worker", cli={"sessionArgs": [123]}), "$.roles.worker.cli.sessionArgs[0]"),
-            (self.role("worker", cli={"newSessionArgs": [""]}), "$.roles.worker.cli.newSessionArgs[0]"),
-            (self.role("worker", cli={"newSessionArgs": [123]}), "$.roles.worker.cli.newSessionArgs[0]"),
             (self.role("worker", cli={"args": [123]}), "$.roles.worker.cli.args[0]"),
             (self.role("worker", cli={"env": {"": "1"}}), "$.roles.worker.cli.env"),
             (self.role("worker", cli={"env": {"A": 1}}), "$.roles.worker.cli.env.A"),
@@ -567,8 +557,6 @@ class ResolveRolesTest(unittest.TestCase):
         self.config(self.user_config, {"roles": {
             "worker": {"mode": "cli", "cli": {
                 "env": {"KEEP": "base", "CHANGE": "base"},
-                "sessionArgs": ["--session-id", "{session_id}"],
-                "newSessionArgs": ["--new-session"],
                 "preflight": {"env": {"CHECK": "base"}, "timeoutSeconds": 19},
                 "rework": {
                     "args": ["--rework"], "env": {"CHANGE": "rework"},
@@ -585,7 +573,7 @@ class ResolveRolesTest(unittest.TestCase):
         cli = dump["roles"]["worker"]["cli"]
         for field in (
             "binary", "provider", "fallbackBinaries", "stdinArg", "nonGitArgs",
-            "extraDirArgs", "sessionArgs", "newSessionArgs", "preflight",
+            "extraDirArgs", "preflight",
         ):
             self.assertEqual(cli["rework"][field], cli[field], field)
         self.assertEqual(cli["rework"]["args"], ["--rework"])
@@ -608,8 +596,6 @@ class ResolveRolesTest(unittest.TestCase):
     def test_cli_fallback_cross_binary_isolation(self):
         self.config(self.user_config, self.role("worker", cli={
             "env": {"BASE_ONLY": "yes"},
-            "sessionArgs": ["--session-id", "{session_id}"],
-            "newSessionArgs": ["--new-session"],
             "fallback": {"binary": "pi"},
         }))
         cli = self.success("--user-config-dir", self.user_dir, "role", "worker")["cli"]
@@ -617,7 +603,6 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(fallback["binary"], "pi")
         for field, value in {
             "fallbackBinaries": [], "args": [], "nonGitArgs": [], "extraDirArgs": [],
-            "sessionArgs": [], "newSessionArgs": [],
             "stdinArg": None, "promptPrefixArgs": [], "env": {}, "preflight": None,
         }.items():
             self.assertEqual(fallback[field], value, field)
@@ -632,7 +617,6 @@ class ResolveRolesTest(unittest.TestCase):
                 self.config(self.user_config, self.role("worker", cli={"fallback": {
                     "binary": "head", "fallbackBinaries": ["/old/head"], "args": ["-n", "1"],
                     "nonGitArgs": ["--non-git"], "extraDirArgs": ["--dir"],
-                    "sessionArgs": ["--sid", "{session_id}"], "newSessionArgs": ["--new"],
                     "promptInput": prompt_input, **prompt_args, "env": {"OLD": "1"},
                     "preflight": {"command": ["head", "--v"], "outputContains": "old"},
                 }}))
@@ -642,7 +626,6 @@ class ResolveRolesTest(unittest.TestCase):
                 self.assertEqual(fallback["promptInput"], prompt_input)
                 for field, value in {
                     "fallbackBinaries": [], "args": [], "nonGitArgs": [], "extraDirArgs": [],
-                    "sessionArgs": [], "newSessionArgs": [],
                     "stdinArg": None, "promptPrefixArgs": [], "env": {}, "preflight": None,
                 }.items():
                     self.assertEqual(fallback[field], value, field)
@@ -992,20 +975,20 @@ class ResolveRolesTest(unittest.TestCase):
         self.invalid(
             self.role("worker", mode="mcp"),
             "$.roles.worker.mode",
-            "mode: \"cli\"" if False else "cli",
-            "{pluginRoot}/scripts/pi-rpc-ctl.sh",
+            "removed",
+            "cli",
         )
         self.invalid(
             self.role("worker", mcp={"provider": "openai"}),
             "$.roles.worker.mcp",
+            "removed",
             "cli",
-            "{pluginRoot}/scripts/pi-rpc-ctl.sh",
         )
         self.invalid_user(
             self.role("custom-mcp", readonly=False, workspace="inherit", prompt=None, mode="mcp"),
             "$.roles.custom-mcp.mode",
+            "removed",
             "cli",
-            "{pluginRoot}/scripts/pi-rpc-ctl.sh",
         )
 
     def test_bidirectional_slots_and_ambiguity(self):

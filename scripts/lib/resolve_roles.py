@@ -28,12 +28,12 @@ ROLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
 NATIVE_FALLBACK_FLAGS = ("fallbackToNativeOnPreflightFail", "fallbackToNativeOnTransientFailure")
 CLI_VARIANTS = ("rework", "fallback")
 CLI_BINARY_BOUND_FIELDS = (
-    "fallbackBinaries", "args", "nonGitArgs", "extraDirArgs", "sessionArgs", "newSessionArgs",
+    "fallbackBinaries", "args", "nonGitArgs", "extraDirArgs",
     "stdinArg", "promptPrefixArgs", "env", "preflight",
 )
 CLI_VARIANT_FIELDS = (
     "provider", "binary", "fallbackBinaries", "args", "nonGitArgs", "extraDirArgs",
-    "sessionArgs", "newSessionArgs", "promptInput", "stdinArg", "promptPrefixArgs", "env",
+    "promptInput", "stdinArg", "promptPrefixArgs", "env",
     "timeoutSeconds", "preflight", "outerModel", "outerLowQuotaFallback",
 )
 CLI_PREFLIGHT_FIELDS = ("command", "outputContains", "env", "timeoutSeconds")
@@ -262,7 +262,7 @@ class Resolver:
                 raise ConfigError(
                     source,
                     field,
-                    "role field 'mcp' was removed; migrate to mode 'cli' with '{pluginRoot}/scripts/pi-rpc-ctl.sh'",
+                    "role field 'mcp' was removed; migrate to mode 'cli'",
                 )
             if allowed is not None and key not in allowed:
                 raise ConfigError(source, field, "unknown key")
@@ -414,7 +414,7 @@ class Resolver:
         if mode == "mcp":
             self.invalid(
                 mode_field,
-                "mode 'mcp' was removed; migrate mode to 'cli' with '{pluginRoot}/scripts/pi-rpc-ctl.sh'",
+                "mode 'mcp' was removed; migrate mode to 'cli'",
             )
         if mode not in ("native", "cli"):
             self.invalid(mode_field, "expected 'native' or 'cli'")
@@ -496,8 +496,6 @@ class Resolver:
         args = self.expect_str_list(cli_cfg, path, "args", nonempty_items=False)
         non_git_args = self.expect_str_list(cli_cfg, path, "nonGitArgs", nonempty_items=False)
         extra_dir_args = self.expect_str_list(cli_cfg, path, "extraDirArgs", nonempty_items=False)
-        session_args = self.expect_str_list(cli_cfg, path, "sessionArgs", nonempty_items=True)
-        new_session_args = self.expect_str_list(cli_cfg, path, "newSessionArgs", nonempty_items=True)
         prompt_input = self.expect(cli_cfg, path, "promptInput", str, optional=optional, extra_origins=mode_origins)
         if prompt_input is not None and prompt_input not in ("stdin", "arg"):
             self.invalid((*path, "promptInput"), "expected 'stdin' or 'arg'")
@@ -534,8 +532,7 @@ class Resolver:
         self.expect(cli_cfg, path, "outerLowQuotaFallback", str, optional=True)
         return dict(
             cli_cfg, fallbackBinaries=fallback_binaries, args=args, nonGitArgs=non_git_args,
-            extraDirArgs=extra_dir_args, sessionArgs=session_args, newSessionArgs=new_session_args,
-            promptPrefixArgs=prompt_prefix_args, env=env,
+            extraDirArgs=extra_dir_args, promptPrefixArgs=prompt_prefix_args, env=env,
             timeoutSeconds=timeout_seconds, preflight=preflight,
         )
 
