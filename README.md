@@ -576,10 +576,13 @@ Schema v1 configurations are no longer supported. Update your user and project
 
 ## Playbooks and engineering skills
 
-The built-in router in [subagent-first](skills/subagent-first/SKILL.md) matches
-Swarm work to one of eight [on-demand playbooks](skills/subagent-first/playbooks/).
-Read the matching playbook before breaking down the work or writing briefs. If
-none applies, follow the standard `subagent-first` workflow.
+The built-in router in [subagent-first](skills/subagent-first/SKILL.md) indexes
+eight [on-demand playbooks](skills/subagent-first/playbooks/) as optional
+references rather than mandatory pre-reads. Read a matching playbook only for
+complex, cross-boundary, or high-risk work that needs domain-specific gates;
+simple, well-scoped tasks can skip playbooks (as well as unnecessary `scout`,
+`plan`, or `reviewer` stages) and go straight to sliced `worker` dispatch under
+the standard `subagent-first` rules.
 
 Twelve engineering skills (all configured with `disable-model-invocation: true`
 so they do not auto-trigger in normal conversations; loaded via `subagent-first`
