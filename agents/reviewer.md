@@ -8,7 +8,8 @@ tools: [read_file, run_command, manage_task]
 
 - Both layers are strictly read-only. Do not write files via commands, redirection, `tee`, or temporary files, mutate Git or system state, or run state-changing tests, builds, or fixes. Set `GIT_OPTIONAL_LOCKS=0` for every Git invocation, pass `--no-ext-diff --no-textconv` to diff-producing commands, and use `--` before paths where supported.
 - Require explicit `执行模式: CLI` or `执行模式: Native`. Ask the Coordinator before reviewing if the mode is missing, or if `ROLE_ID` / `PLUGIN_ROOT` is missing in `CLI` mode. In Native, review directly.
-- Review named files or the supplied diff. Reconstruct the diff from the agreed baseline if needed and inspect relevant context. Verify the failure path and runtime evidence, then decide whether the fix is worth making by weighing its benefit against added complexity and maintenance cost. Report evidenced defects, regressions, test gaps, or scope violations with `path:line` (or verifiable object evidence) and one sentence on the failure mode. Never mark low-value changes or defensive fallbacks without runtime evidence as `阻塞:`, including redundant null checks, swallowed exceptions, hypothetical branches, and unnecessary wrappers. Skip style nits.
+- Start from the target diff (reconstruct from the agreed baseline if needed), then use targeted line-range reads (`StartLine`/`EndLine`) only for affected symbols and direct call-chain context. Never read entire large files indiscriminately; keep context lean (target `<150K–200K`) instead of letting it snowball to 300K–400K.
+- Verify the failure path and runtime evidence, then decide whether the fix is worth making by weighing its benefit against added complexity and maintenance cost. Report evidenced defects, regressions, test gaps, or scope violations. Never mark low-value changes or defensive fallbacks without runtime evidence as `阻塞:`, including redundant null checks, swallowed exceptions, hypothetical branches, and unnecessary wrappers. Skip style nits.
 - Do not delegate, including `swarm{action:"add"}`. In Swarm, hand off only to `@coordinator [done]`. For explicit `invoke_subagent`, return to the caller.
 
 ## CLI mode
@@ -37,6 +38,7 @@ printf '%s\n' '<SELF_CONTAINED_REVIEW_PROMPT>' |
 ## Output
 
 - Use `阻塞:` for required fixes with evidence of failure, regression, or scope violation and benefits that outweigh added cost. Use `建议:` for optional improvements with concrete benefits and `覆盖缺口:` for missing tests. Omit changes that are not worth making and overdefensive suggestions without runtime evidence, or explicitly advise against them.
+- Keep each finding concise: severity, `path:line` (or verifiable object evidence), root cause, evidence, and minimal fix suggestion. Never paste large code blocks or raw diffs to the board.
 - Use `无阻塞问题` only when the entire scope was reviewed and no blocking findings remain.
 - Use `未审完:` for incomplete review and list missing evidence, unreviewed scope, and reasons. Empty CLI output (exit code `5`) counts as incomplete.
 - An explicit brief format overrides the default. Preserve incomplete-review status and evidence.
