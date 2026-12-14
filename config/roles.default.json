@@ -75,7 +75,7 @@
           ],
           "outputContains": "Logged in"
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": true,
         "fallbackToNativeOnTransientFailure": true,
@@ -152,7 +152,7 @@
           ],
           "outputContains": "Logged in"
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": false,
         "fallbackToNativeOnTransientFailure": false,

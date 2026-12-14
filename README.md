@@ -37,7 +37,7 @@ CLI-specific hardcoding. Every role runs in `"native"` or `"cli"` mode:
 
 - **`mode: "native"`**: Runs directly on a native host model (`native.model`).
 - **`mode: "cli"`**: Uses a thin Swarm outer driver (default
-  `outerModel: "gemini-3.8-flash-medium"`, reusing Swarm native
+  `outerModel: "gemini-4-hydrogen-low"`, reusing Swarm native
   `concurrentWorkspace: "share"` for isolated concurrent writes) that invokes
   the unified deterministic runner `scripts/run-cli.sh`. Session-level readiness
   checks run through `scripts/preflight-cli.sh`.
@@ -76,9 +76,9 @@ or a custom `review <id>` entry rather than a dedicated built-in slot.
 
 The default `roles.default.json` configures `worker` in Native mode
 (`gemini-4-neon-medium`) with an opt-in Codex CLI preset (`mode: "cli"`,
-Codex inline args, `outerModel: "gemini-3.8-flash-medium"`, with Native
+Codex inline args, `outerModel: "gemini-4-hydrogen-low"`, with Native
 fallback), and enables `reviewer-codex` (Codex inline read-only args,
-`outerModel: "gemini-3.8-flash-medium"`, used in `council`) as a built-in CLI
+`outerModel: "gemini-4-hydrogen-low"`, used in `council`) as a built-in CLI
 role. Both `cli` blocks ship with `"rework": null` and `"fallback": null`.
 
 ### Resolver commands
@@ -158,7 +158,7 @@ Add this snippet to `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet
           "outputContains": "Preflight OK",
           "timeoutSeconds": 15
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": true,
         "fallbackToNativeOnTransientFailure": true,
@@ -194,7 +194,7 @@ Add this snippet to `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet
           "outputContains": "Preflight OK",
           "timeoutSeconds": 15
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": false,
         "fallbackToNativeOnTransientFailure": false
@@ -224,7 +224,7 @@ A role with `"mode": "cli"` defines its behavior under `roles.<id>.cli`:
 | `env` | Map of environment variables injected when executing the CLI |
 | `timeoutSeconds` | Per-invocation wall-clock timeout in seconds |
 | `preflight` | Object `{command, outputContains, env, timeoutSeconds}` for `preflight-cli.sh` |
-| `outerModel` | **Required** when `mode: "cli"` (the resolver does not auto-fill a default; `config/roles.default.json` uses `"gemini-3.8-flash-medium"`) |
+| `outerModel` | **Required** when `mode: "cli"` (the resolver does not auto-fill a default; `config/roles.default.json` uses `"gemini-4-hydrogen-low"`) |
 | `outerLowQuotaFallback` | Fallback outer driver model on quota exhaustion |
 | `fallbackToNativeOnPreflightFail` | Whether Coordinator may fall back to `native` if preflight fails and no CLI fallback is usable |
 | `fallbackToNativeOnTransientFailure` | Whether Coordinator may fall back to `native` on zero-diff transient failure if no CLI fallback is usable |
@@ -472,7 +472,7 @@ over to Pi.
             "timeoutSeconds": 5
           }
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": true,
         "fallbackToNativeOnTransientFailure": true
@@ -522,7 +522,7 @@ handling and preflight.
           "env": {},
           "timeoutSeconds": 5
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": true,
         "fallbackToNativeOnTransientFailure": true,
@@ -563,7 +563,7 @@ handling and preflight.
           "env": {},
           "timeoutSeconds": 5
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": false,
         "fallbackToNativeOnTransientFailure": false
@@ -609,7 +609,7 @@ handling and preflight.
           "env": {},
           "timeoutSeconds": 5
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": true,
         "fallbackToNativeOnTransientFailure": true
@@ -655,7 +655,7 @@ handling and preflight.
           "env": {},
           "timeoutSeconds": 5
         },
-        "outerModel": "gemini-3.8-flash-medium",
+        "outerModel": "gemini-4-hydrogen-low",
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": true,
         "fallbackToNativeOnTransientFailure": true

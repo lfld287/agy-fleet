@@ -21,7 +21,7 @@ disable-model-invocation: true
 - 按 `slot council` 返回的 `kind` 分支派发严格只读的成员：
   - `kind == "review"`：用 `review.memberRoles` 派发多成员；`review.requiresCliPreflight` 为真时运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' --review <review.id>`（或对 `review.cliRoles` 逐个传 `--role <id>`；不可直接硬编码槽位名）预检所需 CLI 成员。
   - `kind == "role"`：按单个只读 `role` 派发（无 `review.memberRoles` / `review.onIncomplete`）；`role.requiresCliPreflight` 为真时传 `--role <role.id>` 预检。因 `council` 默认要求异构多提供商覆盖，若未获用户显式授权单路评议，须按缺家阻断（`block`）或标 `未审完:` 并报告缺失异构覆盖。
-  - 两种情况均依各自的 `mode` 取 `native.model` 或 `cli.outerModel`（默认 `gemini-3.8-flash-medium`；`CLI` 模式在 brief 中写明 `执行模式: CLI`、`ROLE_ID` 与 `PLUGIN_ROOT`，`Native` 写明 `执行模式: Native`），在 brief 中附非空的 `promptPath` 并要求先读，禁止二次派活。
+  - 两种情况均依各自的 `mode` 取 `native.model` 或 `cli.outerModel`（默认 `gemini-4-hydrogen-low`；`CLI` 模式在 brief 中写明 `执行模式: CLI`、`ROLE_ID` 与 `PLUGIN_ROOT`，`Native` 写明 `执行模式: Native`），在 brief 中附非空的 `promptPath` 并要求先读，禁止二次派活。
 - 默认配置要求三家不同提供商。用户可点名覆盖成员或标为 `non-blocking`。派发前按 `review.requireDistinctProviders` 和 `review.minDistinctProviders` 核对实际覆盖。成员不可用、预检失败或低配额导致缺家时，按 `review.onMissingProvider` 报告缺项，默认停下交用户决定。回退遵守 `review.allowSameProviderFallback` 和协调手册的预检规则，严禁静默降级凑数。
 
 - **Swarm**　仅顶层 Coordinator 调度。完成所需预检后，并行用 `swarm{action:"add"}` 派发解析后的成员。

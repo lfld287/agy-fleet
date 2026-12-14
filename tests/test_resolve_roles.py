@@ -15,7 +15,7 @@ def custom_cli_role(
     provider="pi-ai",
     binary="pi",
     prompt_input="arg",
-    outer_model="gemini-3.8-flash-medium",
+    outer_model="gemini-4-hydrogen-low",
     **extra,
 ):
     cfg = {
@@ -153,7 +153,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(worker["effectiveProvider"], "google")
         self.assertFalse(worker["requiresCliPreflight"])
         self.assertEqual(worker["native"]["model"], "gemini-4-neon-medium")
-        self.assertEqual(worker["cli"]["outerModel"], "gemini-3.8-flash-medium")
+        self.assertEqual(worker["cli"]["outerModel"], "gemini-4-hydrogen-low")
         self.assertEqual(worker["cli"]["timeoutSeconds"], 600)
         self.assertEqual(worker["cli"]["preflight"]["timeoutSeconds"], 30)
         self.assertEqual(worker["cli"]["preflight"]["env"], {})
