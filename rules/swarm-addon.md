@@ -20,5 +20,5 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 - 环境或沙箱阻塞时，严禁代劳或静默绕过。
 - 按需独立审查，实现与审查一律只向 `@coordinator [done]` 交接。
 - Coordinator 实际核验并独占 Git 提交，进入 Swarm 后不代写业务代码。
-- 非微小实现与修复任务须先拆分为可独立验收的有序切片再按步派发，严禁整包丢给单个 `worker`（粒度与例外见 [`subagent-first`](../skills/subagent-first/SKILL.md)）。
+- 实现与修复任务须按上下文负担拆分为内聚且可独立验收的切片再按步派发，严禁整包丢给单个 `worker`，亦不得将不同切片轮番塞给同一旧成员（详见 [`subagent-first`](../skills/subagent-first/SKILL.md)）。
 - Coordinator 每次休眠前（调用 `swarm_wait` 或结束本轮等待成员回报前）若有新进展，须先向用户简明汇报进度；无新进展则不重复播报。

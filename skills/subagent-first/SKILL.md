@@ -43,9 +43,9 @@ disable-model-invocation: true
 ## 三、拆步派发、并行协作、轻量基线与自包含 Brief
 
 - 开局用 `swarm{action:"title"}` 命名；若环境提供 `swarm_pane`，则其与 `narrator` 互斥；若 `swarm{action:"add"}` 返回 `open_board`，首轮回复末行原样贴出最新 `open_board`。
-- **先拆后派与 ~400 行软上限**：非微小任务（> 1–2 文件或预计 > ~400 行）须先由 `plan` 或 Coordinator 按文件、模块或职责等可独立验收的语义边界拆为有序切片，严禁整块丢给单个 `worker`（1–2 文件且 <= ~400 行无需强拆）；禁跨函数/符号硬切。单 `worker` 单次改动控制在**约 400 行以内**（软上限，可略浮动）；单文件超限优先纵向分步串行。仅当拆分致中间态无法编译/验证（原子迁移/重构）或主体为批量重命名、纯删除、锁/生成/快照文件时允许不强拆/超限，须在方案或 brief 写明理由。
+- **按上下文负担拆分与单目标原则**：由 `plan` 或 Coordinator 逐项评估**阅读范围、背景与依赖、实现复杂度、验证与返工成本**，按文件、模块或职责等语义边界拆分，让每名 `worker` 聚焦**一个内聚且可独立验收的目标**，保持上下文干净并为验证与返工留足余量。不按行数或 token 设预算；负担过重就重拆，不砍范围或测试；严禁整包丢给单个 `worker`，禁跨函数/符号硬切。本身已内聚轻量或原子不可分的变更自然作为一个单元，无需强拆。
 - **休眠前进度汇报**：不强制维护 `update_steps`/待办清单。**Coordinator 每次休眠前（调用 `swarm_wait` 或结束本轮等待成员返回前），若有新进展或状态变化，须向用户简明汇报进度（标明已完成、进行中与尚未验收）；无新进展则不重复汇报**。
-- 同波次无依赖且无同文件重叠的切片可同轮并行 `add`（隔离写用 `share`/`branch`，合入后复验总 diff）；有依赖或同文件切片严格串行，验收并刷新基线后再派下一步，同文件禁并发写。首轮 `add` 后等 `@coordinator` 唤醒，后续用 `swarm_wait{since}`，禁轮询。`#seq` 引用前文，需唤醒才 `@name`。
+- **独立生命周期与并发调度**：`waiting` 不清空历史——**不把拆开的不同切片轮番塞给同一 `worker`**。仅同目标返工或补证时复用原成员；换目标、需独立视角、上下文冗杂/约束混淆或压缩丢关键信息时新建成员。同波次无依赖且无同文件重叠的切片可同轮并行 `add`（隔离写用 `share`/`branch`，合入后复验总 diff）；有依赖或同文件切片严格串行，验收并刷新基线后再派下一步，同文件禁并发写。首轮 `add` 后等 `@coordinator` 唤醒，后续用 `swarm_wait{since}`，禁轮询。`#seq` 引用前文，需唤醒才 `@name`。
 - Brief 自包含最新需求、验收标准、允许与禁止路径、关键事实、绝对工作区路径与 `cwd`、交付物、指定验证命令或人工判据、默认 10 分钟软期限。
 - Brief 写明审查判定、统一向 `@coordinator [done]` 交接、禁二次派活、禁 Git 提交推送、禁顺手重构。额外改动须先报理由获批。
 - 干净 Git 用 `GIT_OPTIONAL_LOCKS=0 git status --porcelain` 成功且输出为空、`GIT_OPTIONAL_LOCKS=0 git rev-parse HEAD` 的完整 SHA 和允许路径作为 HEAD 中可读已跟踪文件的基线。可自行采集，无需单派 `scout`。
@@ -58,8 +58,9 @@ disable-model-invocation: true
 - 区分「已返回／待验收」「未通过」「已完成」。核验实际 diff、指定命令真实退出码与输出或人工证据。并发写先合入主工作区再复验总 diff，按需派审。**Gemini 防御性复核门禁**：Coordinator 汇总审查时必须逐条判断**是否值得做**；尤其对任一审查方（含经外部 CLI 运行的 GPT 审查方，如 `gpt-6.2-astra`），因 GPT 审查方防御倾向强，其提出的每一条阻塞项或建议项在进入返工前，**必须由 Gemini（Coordinator，必要时结合 `reviewer-gemini`）做反过度防御判断与「是否值得做」裁决**——逐条核验真实运行时触发路径、实际风险收益与新增复杂度/维护成本；对假想边界、无实证空值/兜底保护、过度包装或低 ROI 项直接驳回并记录理由，禁止原样照单派返工。公共接口或行为边界有分歧时交用户拍板。只派 `worker` 修复经裁决有实证且值得做的阻塞项，解决后复验。
 - 越界先问理由，按基线逐块回退，禁整文件回退。归属不清则保留并请用户决定。回退后复核改动并重跑验证。
 - 非审查收口返工（如同因卡死或未推进）确认停写后，单任务最多重试 1 次，仍失败即停止并上报。非 `council`/`polish` 审查已有实证推进、只剩经裁决值得修的独立审查局部阻塞项时，单任务另给最多 1 次审查收口返工，不占前述重试额度。收口后仍有任意阻塞项、未推进或复验失败即停止并上报。显式 `council` 或 `polish` 多轮闭环按各自技能（[`../council/SKILL.md`](../council/SKILL.md)、[`../polish/SKILL.md`](../polish/SKILL.md)）的轮次上限执行，其间未推进或复验失败仍受前述非审查返工 1 次上限约束。两类额度均为单任务累计上限，互不挪用，错误变化、新增阻塞项、刷新基线或切换模型均不重置额度。返工 brief 带当前有效基线。
-- Native 返工保持原角色、成员名与工作区，必要时用 `swarm{action:"model", name, model}` 原地切到 `native.reworkModel`，省略时用 `native.model`。
-- CLI 返工唤醒原成员并沿用原 `ROLE_ID`。任务若已切到 `fallback`，brief 继续用 `CLI_PROFILE: fallback`，不切回已失败的 profile；否则指定 `CLI_PROFILE: rework`。未配置 `cli.rework` 时，runner 沿用基础 `cli`（`effectiveProfile: default`）。有 `cli.rework` 且 `(ROLE_ID, rework)` 尚未通过会话预检时，先用 `--profile rework` 预检，失败按第二节处理。若生效的 `outerModel` 与当前外层模型不同，Coordinator 用 `swarm{action:"model", name, model}` 原地切换。
+- 同目标返工默认复用原成员；若原成员已上下文冗杂、约束混淆或压缩丢失关键信息，则按第三节独立生命周期原则新建成员接续（带最新基线）。
+- Native 返工复用原成员时保持原角色、成员名与工作区，必要时用 `swarm{action:"model", name, model}` 原地切到 `native.reworkModel`，省略时用 `native.model`。
+- CLI 返工复用原成员时唤醒原成员并沿用原 `ROLE_ID`。任务若已切到 `fallback`，brief 继续用 `CLI_PROFILE: fallback`，不切回已失败的 profile；否则指定 `CLI_PROFILE: rework`。未配置 `cli.rework` 时，runner 沿用基础 `cli`（`effectiveProfile: default`）。有 `cli.rework` 且 `(ROLE_ID, rework)` 尚未通过会话预检时，先用 `--profile rework` 预检，失败按第二节处理。若生效的 `outerModel` 与当前外层模型不同，Coordinator 用 `swarm{action:"model", name, model}` 原地切换。
 - Coordinator 验收后独占 `git add -- <明确路径>` 和 `git commit`。未授权不得 `push`。
 - 集成验收后主动 `kill` 无后续任务的完工业务成员，先确认 `waiting`，需提交时等 `git commit` 成功。只读交付消费后可 `kill`。异常、取消或驳回的隔离工作区先披露并确认去留再 `kill`。
 - 有 `monitor` 时在最终汇报前向面板发送无 `@` 的 `[done] <summary>`。
