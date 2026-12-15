@@ -16,7 +16,7 @@ disable-model-invocation: true
 
 ## 2. 派发只读成员
 
-按 [`subagent-first`](../subagent-first/SKILL.md) 第二节定位 `<PLUGIN_ROOT>`，运行 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> slot council`。槽位为 `null` 时查询退出 `3`，报告不可用并停止本次评议。解析失败时报告错误并停止派发。
+按 [`swarm-addon`](../../rules/swarm-addon.md) 第二节定位 `<PLUGIN_ROOT>`，运行 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> slot council`。槽位为 `null` 时查询退出 `3`，报告不可用并停止本次评议。解析失败时报告错误并停止派发。
 
 - 按 `slot council` 返回的 `kind` 分支派发严格只读的成员：
   - `kind == "review"`：用 `review.memberRoles` 派发多成员；`review.requiresCliPreflight` 为真时运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' --review <review.id>`（或对 `review.cliRoles` 逐个传 `--role <id>`；不可直接硬编码槽位名）预检所需 CLI 成员。
@@ -32,7 +32,7 @@ disable-model-invocation: true
 1. 每轮让成员并行独立只读审查同一固定快照。成员返回即核对代码与事实，整理有效发现与分歧。所有阻塞成员本轮全部返回前，禁止修改同一工作区文件。修复前若仍有 `non-blocking` 成员在同一工作区运行，须先终止这些成员，或确认已无成员继续读取该工作区。其迟到结果仅作参考。
 2. 主控逐条判断是否值得改，优先核查运行时证据，反驳超出目标或缺乏依据的建议。改变公共接口、扩大范围或执行不可逆操作前，停下请用户拍板。
 3. 任一阻塞成员本轮失败或返回 `未审完:` 时，`kind == "review"` 按 `review.onIncomplete` 停止收敛循环，`kind == "role"` 直接停止收敛循环，保留 `未审完:` 及相关证据并交用户拍板。仅当全部阻塞成员完整完成本轮并满足提供商覆盖要求，才可在全员满意或无值得修的阻塞项时按收敛结束。轮次上限在 `kind == "review"` 时取 `review.maxRounds`（默认配置及 `kind == "role"` 为 **3 轮**），用户明确指定时从其要求。达上限仍未收敛时停止循环，汇总剩余分歧交用户拍板。
-4. 显式触发 `/council` 默认授权在已定本地工作区范围内做最小修复并复审。若用户要求仅只读评审或讲解 PR，或命中只读 [`pr-review`](../subagent-first/playbooks/pr-review.md) 场景，从准备快照起保持只读，首轮汇报结论后待用户拍板再转入修复。仍有轮次且确认需改时，等全部阻塞成员停审后修复并复跑验证；Swarm 由 Coordinator 按 [`subagent-first`](../subagent-first/SKILL.md) 第三节按上下文负担拆分与独立生命周期原则拆分修复并派 `worker` 分步或并行修改，Coordinator 不代写业务代码。全部修复验证通过后，将统一快照交全部阻塞成员进行下一轮（Round N+1）。
+4. 显式触发 `/council` 默认授权在已定本地工作区范围内做最小修复并复审。若用户要求仅只读评审或讲解 PR，或命中只读 [`pr-review`](../../playbooks/pr-review.md) 场景，从准备快照起保持只读，首轮汇报结论后待用户拍板再转入修复。仍有轮次且确认需改时，等全部阻塞成员停审后修复并复跑验证；Swarm 由 Coordinator 按 [`swarm-addon`](../../rules/swarm-addon.md) 第三节按上下文负担拆分与独立生命周期原则拆分修复并派 `worker` 分步或并行修改，Coordinator 不代写业务代码。全部修复验证通过后，将统一快照交全部阻塞成员进行下一轮（Round N+1）。
 
 ## 输出
 

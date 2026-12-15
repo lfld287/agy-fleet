@@ -11,5 +11,5 @@
    5. 后台做（异步／移出关键路径）。
    6. 并发做。
    7. 降单次成本。
-3. **逐项验证。** 跨边界先用 [`architect`](../../architect/SKILL.md) 定型。派 `worker` 逐项实现，每项单独采集 trace，验证各自效果。
+3. **逐项验证。** 跨边界先用 [`architect`](../skills/architect/SKILL.md) 定型。派 `worker` 逐项实现，每项单独采集 trace，验证各自效果。
 4. **同表面对比。** 按测量基线条件复测，比较优化前后按同一口径采集的 profile／trace 和指标，给出实测数值、delta 与产物路径。

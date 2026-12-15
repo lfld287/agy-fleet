@@ -1,0 +1,11 @@
+{
+  "agy-fleet-swarm-bootstrap": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/swarm-bootstrap-hook.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}

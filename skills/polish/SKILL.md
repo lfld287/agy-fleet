@@ -18,19 +18,19 @@ disable-model-invocation: true
 
 ## 2. 解析角色与预检
 
-- 按 [`subagent-first`](../subagent-first/SKILL.md) 第二节定位 `<PLUGIN_ROOT>`，解析 `slot review`（用户明确指定其他审查组或工具时改用对应 `review <id>` 或 `role <id>`）与 `slot implement`。按 `slot review` 返回的 `kind` 分支：`kind == "review"` 读取 `review.memberRoles` 并用 `--review <review.id>` 预检；`kind == "role"` 读取单个只读 `role`（无 `review.memberRoles` / `review.onIncomplete`）并用 `--role <role.id>` 预检。
+- 按 [`swarm-addon`](../../rules/swarm-addon.md) 第二节定位 `<PLUGIN_ROOT>`，解析 `slot review`（用户明确指定其他审查组或工具时改用对应 `review <id>` 或 `role <id>`）与 `slot implement`。按 `slot review` 返回的 `kind` 分支：`kind == "review"` 读取 `review.memberRoles` 并用 `--review <review.id>` 预检；`kind == "role"` 读取单个只读 `role`（无 `review.memberRoles` / `review.onIncomplete`）并用 `--role <role.id>` 预检。
 - 槽位缺失（退出 `3`）或配置校验失败（退出 `1`）时立即停止并报告。`requiresCliPreflight` 为真时，按协调手册完成只读预检与回退判定。
 
 ## 3. 审查 → 修复 → 复审闭环（最多 3 轮）
 
 每完成一次完整审查记为 **Round N**，默认上限 **3 轮**（用户明确指定其他轮次上限时从其要求）。
 
-1. **只读审查（Review）**　在固定快照上并行派发 `slots.review` 的严格只读审查成员（`kind == "review"` 时派发 `review.memberRoles`，`kind == "role"` 时派发单个只读 `role`；依 [`subagent-first`](../subagent-first/SKILL.md) 第二、四节传模型、附 `promptPath` 并核对提供商覆盖，若要求异构覆盖而仅配置单角色则标 `未审完:`）。本轮全部阻塞审查成员返回前，禁止修改同一工作区文件。
+1. **只读审查（Review）**　在固定快照上并行派发 `slots.review` 的严格只读审查成员（`kind == "review"` 时派发 `review.memberRoles`，`kind == "role"` 时派发单个只读 `role`；依 [`swarm-addon`](../../rules/swarm-addon.md) 第二、四节传模型、附 `promptPath` 并核对提供商覆盖，若要求异构覆盖而仅配置单角色则标 `未审完:`）。本轮全部阻塞审查成员返回前，禁止修改同一工作区文件。
 2. **裁决（Triage）**　Coordinator 逐条核验代码与实证，收敛确认需修的阻塞项，剔除缺乏依据或纯风格抱怨的项。涉及公共接口变更、扩大范围或不可逆操作前，停下请用户拍板。
 3. **提前收敛或异常中止**
    - 任一阻塞审查成员失败或返回 `未审完:` 时，`kind == "review"` 按 `review.onIncomplete` 处理，`kind == "role"` 直接停止循环并披露缺项，严禁按“没问题”放行。
    - 全部阻塞审查成员完整完成且满足提供商覆盖，且**无确认需修的阻塞项** → 立即结束循环并汇报收敛结果。
-4. **拆分修复与验证（Split, Fix & Verify）**　仅当未达轮次上限（默认 `N < 3`）且存在确认需修的阻塞项时，确认全部审查成员已停审。**先拆后派**：按 [`subagent-first`](../subagent-first/SKILL.md) 第三节的上下文负担原则（单成员上下文尽量控在 `<150K–200K`），以独立文件、模块或问题域拆分为内聚且可独立验收的修复切片；禁止将本轮全部阻塞项整包丢给单个 `worker` 或把多个常规切片轮番塞给同一旧 `worker`（仅轻量上下文 ≤60K、文件强重叠且缓存仍热的极短尾微切片允许温热复用原 `worker`）。**分步或并行推进**：无同文件冲突且无依赖的切片可用 `share`/`branch` 隔离并行派发 `worker`（`slots.implement`）并在合入主工作区后复验总 diff；同文件或有依赖的切片严格串行分批推进，逐批推进并验证（Coordinator 不代写业务代码；其间未推进或复验失败仍合计受 [`subagent-first`](../subagent-first/SKILL.md) 第四节单任务非审查返工上限约束）。**本轮统一复验**：本轮全部切片合入验收并在统一快照跑通指定验证命令后，再送入 `Round N+1` 复审。
+4. **拆分修复与验证（Split, Fix & Verify）**　仅当未达轮次上限（默认 `N < 3`）且存在确认需修的阻塞项时，确认全部审查成员已停审。**先拆后派**：按 [`swarm-addon`](../../rules/swarm-addon.md) 第三节的上下文负担原则（单成员上下文尽量控在 `<150K–200K`），以独立文件、模块或问题域拆分为内聚且可独立验收的修复切片；禁止将本轮全部阻塞项整包丢给单个 `worker` 或把多个常规切片轮番塞给同一旧 `worker`（仅轻量上下文 ≤60K、文件强重叠且缓存仍热的极短尾微切片允许温热复用原 `worker`）。**分步或并行推进**：无同文件冲突且无依赖的切片可用 `share`/`branch` 隔离并行派发 `worker`（`slots.implement`）并在合入主工作区后复验总 diff；同文件或有依赖的切片严格串行分批推进，逐批推进并验证（Coordinator 不代写业务代码；其间未推进或复验失败仍合计受 [`swarm-addon`](../../rules/swarm-addon.md) 第四节单任务非审查返工上限约束）。**本轮统一复验**：本轮全部切片合入验收并在统一快照跑通指定验证命令后，再送入 `Round N+1` 复审。
 5. **满 3 轮硬停并询问用户**　完成第 3 轮审查后若**仍有未解决的阻塞项**，**立即停止循环，严禁自动进入第 4 轮**。汇总前 3 轮已解决项、剩余阻塞项、验证输出与继续成本，明确询问用户是否继续下一轮（或开启下一批最多 3 轮），获批后再继续。
 
 ## 输出

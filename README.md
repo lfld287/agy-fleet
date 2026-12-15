@@ -1,11 +1,11 @@
 # AGY Fleet
 
-AGY Fleet is a portable agy plugin. It combines on-demand Swarm Coordinator
-rules, the `subagent-first` coordination workflow, four specialized agent
-prompts (`scout`, `plan`, `worker`, `reviewer`), 8 on-demand playbooks, 12
-standalone engineering skills, and Schema v2 dynamic `native` / `cli` role
-execution. Swarm coordination
-starts when you invoke `/swarm` or resume an active Swarm.
+AGY Fleet is a portable agy plugin. It combines single-file, on-demand Swarm
+Coordinator rules (`rules/swarm-addon.md`), `PreInvocation` bootstrap
+acceleration, four specialized agent prompts (`scout`, `plan`, `worker`,
+`reviewer`), 8 on-demand playbooks, 12 standalone engineering skills, and Schema
+v2 dynamic `native` / `cli` role execution. Swarm coordination starts when you
+invoke `/swarm` or resume an active Swarm.
 
 ## Install and migrate
 
@@ -88,6 +88,8 @@ Role resolution requires Bash and Python 3.9+. From the plugin root, use
 
 ```sh
 scripts/resolve-roles.sh --cwd /path/to/repo validate
+scripts/resolve-roles.sh --cwd /path/to/repo summary --format text
+scripts/resolve-roles.sh --cwd /path/to/repo summary --format json
 scripts/resolve-roles.sh --cwd /path/to/repo dump
 scripts/resolve-roles.sh --cwd /path/to/repo role worker
 scripts/resolve-roles.sh --cwd /path/to/repo slot implement
@@ -95,6 +97,21 @@ scripts/resolve-roles.sh --cwd /path/to/repo review council
 scripts/resolve-roles.sh --cwd /path/to/repo cli-roles --format json
 scripts/resolve-roles.sh --cwd /path/to/repo cli-roles --format lines
 ```
+
+Use `summary [--format json|text]` for a compact overview of resolved roles,
+slots, and reviews (defaults to `json`; use `--format text` as the recommended
+fallback when the `PreInvocation` hook did not inject a bootstrap snapshot), and
+`dump` when full resolved JSON is needed.
+
+### Single-file rules and `PreInvocation` bootstrap
+
+All Swarm Coordinator rules, hard guardrails, role/preflight procedures, and
+routing tables live in a single file: [rules/swarm-addon.md](rules/swarm-addon.md)
+(eliminating two-hop indirection). When the `PreInvocation` hook (`hooks.json`
+and `scripts/swarm-bootstrap-hook.sh`) injects `[AGY_FLEET_SWARM_BOOTSTRAP]`
+with the rules, effective role summary, and `git status` snapshot, the
+Coordinator short-circuits and skips re-reading `rules/swarm-addon.md` or
+re-running `resolve-roles.sh summary`/`dump`.
 
 In single-agent mode, the host's `invoke_subagent` discovery is limited to the
 plugin's static `agents/*.md` files. Custom roles in `roles.json` are available
@@ -566,16 +583,16 @@ Schema v1 configurations are no longer supported. Update your user and project
 
 ## Playbooks and engineering skills
 
-The built-in router in [subagent-first](skills/subagent-first/SKILL.md) indexes
-eight [on-demand playbooks](skills/subagent-first/playbooks/) as optional
+The built-in router in [rules/swarm-addon.md](rules/swarm-addon.md) indexes
+eight [on-demand playbooks](playbooks/) as optional
 references rather than mandatory pre-reads. Read a matching playbook only for
 complex, cross-boundary, or high-risk work that needs domain-specific gates;
 simple, well-scoped tasks can skip playbooks (as well as unnecessary `scout`,
 `plan`, or `reviewer` stages) and go straight to sliced `worker` dispatch under
-the standard `subagent-first` rules.
+the standard `swarm-addon` rules.
 
 Twelve engineering skills (all configured with `disable-model-invocation: true`
-so they do not auto-trigger in normal conversations; loaded via `subagent-first`
+so they do not auto-trigger in normal conversations; loaded via `rules/swarm-addon.md`
 inside `/swarm` or invoked explicitly via `/<skill>`) cover review-fix-review
 convergence loops (`polish`), code tracing (`how`), design history (`why`),
 system explanation (`teach`), architecture (`architect`), change impact
@@ -595,6 +612,7 @@ python3 -B -m unittest discover -s tests -v
 ```text
 agy-fleet/
 ├── .gitignore
+├── hooks.json
 ├── plugin.json
 ├── README.md
 ├── agents/
@@ -604,15 +622,26 @@ agy-fleet/
 │   └── reviewer.md
 ├── config/
 │   └── roles.default.json
+├── playbooks/
+│   ├── authoring-a-skill.md
+│   ├── bug-fix.md
+│   ├── feature.md
+│   ├── investigation.md
+│   ├── perf-issue.md
+│   ├── pr-review.md
+│   ├── prototype.md
+│   └── refactoring.md
 ├── rules/
 │   └── swarm-addon.md
 ├── scripts/
 │   ├── lib/
 │   │   ├── resolve_roles.py
-│   │   └── run_cli.py
+│   │   ├── run_cli.py
+│   │   └── swarm_bootstrap_hook.py
 │   ├── preflight-cli.sh
 │   ├── resolve-roles.sh
-│   └── run-cli.sh
+│   ├── run-cli.sh
+│   └── swarm-bootstrap-hook.sh
 ├── skills/
 │   ├── architect/
 │   │   └── SKILL.md
@@ -632,17 +661,6 @@ agy-fleet/
 │   │   └── SKILL.md
 │   ├── sharpen/
 │   │   └── SKILL.md
-│   ├── subagent-first/
-│   │   ├── SKILL.md
-│   │   └── playbooks/
-│   │       ├── authoring-a-skill.md
-│   │       ├── bug-fix.md
-│   │       ├── feature.md
-│   │       ├── investigation.md
-│   │       ├── perf-issue.md
-│   │       ├── pr-review.md
-│   │       ├── prototype.md
-│   │       └── refactoring.md
 │   ├── teach/
 │   │   └── SKILL.md
 │   ├── unslop/
@@ -651,7 +669,8 @@ agy-fleet/
 │       └── SKILL.md
 └── tests/
     ├── test_cli_runner.py
-    └── test_resolve_roles.py
+    ├── test_resolve_roles.py
+    └── test_swarm_hook.py
 ```
 
 ## Optional external enhancements

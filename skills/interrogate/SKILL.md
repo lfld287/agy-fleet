@@ -17,7 +17,7 @@ disable-model-invocation: true
 ## 2. 隔离对抗（Challenge）
 
 - 让对抗者独立检查同一快照和意图。使用只读环境或隔离临时副本、worktree。隔离环境须拷入范围内的未提交变更。
-- 顶层按 [`subagent-first`](../subagent-first/SKILL.md) 第二节定位 `<PLUGIN_ROOT>`，运行 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> slot interrogate` 解析 `slots.interrogate`，并按返回的 `kind` 分支：
+- 顶层按 [`swarm-addon`](../../rules/swarm-addon.md) 第二节定位 `<PLUGIN_ROOT>`，运行 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> slot interrogate` 解析 `slots.interrogate`，并按返回的 `kind` 分支：
   - `kind == "review"`：使用 `review.memberRoles` 中的只读成员；`review.requiresCliPreflight` 为真时运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' --review <review.id>`（或对 `review.cliRoles` 逐个传 `--role <id>`；不可将槽位名 `interrogate` 直接传给 `--review`）。
   - `kind == "role"`：直接派发单个只读 `role`（无 `review.memberRoles` / `review.onIncomplete`）；`role.requiresCliPreflight` 为真时传 `--role <role.id>` 预检；若需要异构覆盖，按协调手册标 `未审完:` 或 `block`。
   - 两种情况均在 brief 中附非空的 `promptPath` 并要求先读，按成员的 `mode` 派发（`native` 取 `native.model`；`cli` 取 `cli.outerModel` 并在 brief 写明 `执行模式: CLI`、`ROLE_ID` 与 `PLUGIN_ROOT`）。

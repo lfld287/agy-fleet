@@ -789,6 +789,205 @@ class Resolver:
             cliRoles=self.cli_role_summaries(),
         )
 
+    def _summary_slots(self):
+        result = {}
+        for slot in SLOT_POLICIES:
+            target = self.slots.get(slot)
+            if target is None:
+                result[slot] = {"kind": None, "target": None}
+                continue
+            registry, _ = self._slot_matches(slot, target)[0]
+            kind = "role" if registry == "roles" else "review"
+            result[slot] = {"kind": kind, "target": target}
+        return result
+
+    @staticmethod
+    def _summary_role(role):
+        entry = {
+            "mode": role["mode"],
+            "readonly": role["readonly"],
+            "workspace": role["workspace"],
+        }
+        if role.get("concurrentWorkspace") is not None:
+            entry["concurrentWorkspace"] = role["concurrentWorkspace"]
+        entry["effectiveProvider"] = role["effectiveProvider"]
+        entry["promptPath"] = role["promptPath"]
+        if role.get("skill") is not None:
+            entry["skill"] = role["skill"]
+        entry["requiresCliPreflight"] = role["requiresCliPreflight"]
+        native = role.get("native")
+        if native is not None:
+            entry["native"] = {
+                key: native[key]
+                for key in ("provider", "model", "reworkModel", "lowQuotaFallback", "lowQuotaFallbackProvider")
+                if native.get(key) is not None
+            }
+        cli_cfg = role.get("cli")
+        if cli_cfg is not None:
+            compact_cli = {}
+            for field in ("provider", "binary", "outerModel", "outerLowQuotaFallback"):
+                if cli_cfg.get(field) is not None:
+                    compact_cli[field] = cli_cfg[field]
+            for flag in NATIVE_FALLBACK_FLAGS:
+                if flag in cli_cfg:
+                    compact_cli[flag] = cli_cfg[flag]
+            compact_cli["hasRework"] = cli_cfg.get("rework") is not None
+            compact_cli["hasFallback"] = cli_cfg.get("fallback") is not None
+            for variant in CLI_VARIANTS:
+                variant_cfg = cli_cfg.get(variant)
+                if variant_cfg is None:
+                    continue
+                overrides = {
+                    field: variant_cfg.get(field)
+                    for field in ("provider", "binary", "outerModel", "outerLowQuotaFallback")
+                    if variant_cfg.get(field) != cli_cfg.get(field)
+                }
+                if overrides:
+                    compact_cli[variant] = overrides
+            entry["cli"] = compact_cli
+        return entry
+
+    @staticmethod
+    def _summary_review(review):
+        entry = {
+            "members": review["members"],
+            "distinctProviders": review["distinctProviders"],
+            "requireDistinctProviders": review.get("requireDistinctProviders"),
+            "minDistinctProviders": review["minDistinctProviders"],
+            "allowSameProviderFallback": review.get("allowSameProviderFallback"),
+            "onMissingProvider": review.get("onMissingProvider"),
+            "onIncomplete": review.get("onIncomplete"),
+        }
+        if review.get("maxRounds") is not None:
+            entry["maxRounds"] = review["maxRounds"]
+        entry["requiresCliPreflight"] = review["requiresCliPreflight"]
+        entry["cliRoles"] = review["cliRoles"]
+        return entry
+
+    def summary(self):
+        return dict(
+            schemaVersion=2,
+            pluginRoot=str(PLUGIN_ROOT),
+            sources=self.sources,
+            slots=self._summary_slots(),
+            roles={role_id: self._summary_role(role) for role_id, role in self.roles.items()},
+            reviews={review_id: self._summary_review(review) for review_id, review in self.reviews.items()},
+            cliRoles=self.cli_role_summaries(),
+        )
+
+    @staticmethod
+    def _escape_summary_scalar(value):
+        text = str(value)
+        out = []
+        for ch in text:
+            if ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 32 or ord(ch) == 127 or ch in ("\u0085", "\u2028", "\u2029"):
+                out.append(f"\\u{ord(ch):04x}" if ch in ("\u0085", "\u2028", "\u2029") else f"\\x{ord(ch):02x}")
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    def summary_text(self):
+        esc = self._escape_summary_scalar
+        data = self.summary()
+        lines = [
+            f"pluginRoot: {esc(data['pluginRoot'])}",
+            "sources: " + " ".join(f"{esc(k)}={esc(v) if v else 'none'}" for k, v in data["sources"].items()),
+            "slots: " + " ".join(
+                f"{esc(slot)}={esc(info['kind'])}:{esc(info['target'])}"
+                if info["target"] is not None
+                else f"{esc(slot)}=none"
+                for slot, info in data["slots"].items()
+            ),
+            "roles:",
+        ]
+        for role_id, role in data["roles"].items():
+            parts = [
+                f"mode={esc(role['mode'])}",
+                f"ro={str(role['readonly']).lower()}",
+                f"ws={esc(role['workspace'])}",
+            ]
+            if "concurrentWorkspace" in role:
+                parts.append(f"cws={esc(role['concurrentWorkspace'])}")
+            parts.append(f"provider={esc(role['effectiveProvider'])}")
+            if role["requiresCliPreflight"]:
+                parts.append("preflight=true")
+            native = role.get("native")
+            if native is not None:
+                if role["mode"] == "cli" and native.get("provider"):
+                    parts.append(f"nativeProvider={esc(native['provider'])}")
+                parts.append(f"model={esc(native['model'])}")
+                if native.get("reworkModel") and native["reworkModel"] != native["model"]:
+                    parts.append(f"reworkModel={esc(native['reworkModel'])}")
+                if native.get("lowQuotaFallback"):
+                    parts.append(f"fallback={esc(native['lowQuotaFallback'])}")
+                if native.get("lowQuotaFallbackProvider"):
+                    parts.append(f"fallbackProvider={esc(native['lowQuotaFallbackProvider'])}")
+            cli_cfg = role.get("cli")
+            if cli_cfg is not None:
+                cli_parts = []
+                if "provider" in cli_cfg:
+                    cli_parts.append(f"provider={esc(cli_cfg['provider'])}")
+                if "binary" in cli_cfg:
+                    cli_parts.append(f"bin={esc(cli_cfg['binary'])}")
+                if "outerModel" in cli_cfg:
+                    cli_parts.append(f"outer={esc(cli_cfg['outerModel'])}")
+                if "outerLowQuotaFallback" in cli_cfg:
+                    cli_parts.append(f"outerFallback={esc(cli_cfg['outerLowQuotaFallback'])}")
+                if "fallbackToNativeOnPreflightFail" in cli_cfg:
+                    cli_parts.append(
+                        f"nativeOnPreflightFail={str(cli_cfg['fallbackToNativeOnPreflightFail']).lower()}"
+                    )
+                if "fallbackToNativeOnTransientFailure" in cli_cfg:
+                    cli_parts.append(
+                        f"nativeOnTransientFail={str(cli_cfg['fallbackToNativeOnTransientFailure']).lower()}"
+                    )
+                cli_parts.append(f"rework={str(cli_cfg['hasRework']).lower()}")
+                cli_parts.append(f"fallback={str(cli_cfg['hasFallback']).lower()}")
+                for variant in CLI_VARIANTS:
+                    if variant in cli_cfg:
+                        overrides = cli_cfg[variant]
+                        if "provider" in overrides:
+                            val = overrides["provider"]
+                            cli_parts.append(f"{variant}Provider={esc(val) if val is not None else 'none'}")
+                        if "binary" in overrides:
+                            val = overrides["binary"]
+                            cli_parts.append(f"{variant}Bin={esc(val) if val is not None else 'none'}")
+                        if "outerModel" in overrides:
+                            val = overrides["outerModel"]
+                            cli_parts.append(f"{variant}Outer={esc(val) if val is not None else 'none'}")
+                        if "outerLowQuotaFallback" in overrides:
+                            val = overrides["outerLowQuotaFallback"]
+                            cli_parts.append(f"{variant}OuterFallback={esc(val) if val is not None else 'none'}")
+                parts.append("cli[" + " ".join(cli_parts) + "]")
+            if "skill" in role:
+                parts.append(f"skill={esc(role['skill'])}")
+            if role["promptPath"] is not None:
+                parts.append(f"prompt={esc(role['promptPath'])}")
+            lines.append(f"- {esc(role_id)}: " + " ".join(parts))
+        lines.append("reviews:")
+        for review_id, review in data["reviews"].items():
+            parts = [
+                f"members={','.join(esc(m) for m in review['members'])}",
+                f"providers={','.join(esc(p) for p in review['distinctProviders'])}",
+                f"distinct={str(bool(review['requireDistinctProviders'])).lower()}",
+                f"min={review['minDistinctProviders']}",
+                f"sameFallback={str(bool(review['allowSameProviderFallback'])).lower()}",
+                f"onMissing={esc(review['onMissingProvider']) if review['onMissingProvider'] else 'none'}",
+                f"onIncomplete={esc(review['onIncomplete']) if review['onIncomplete'] else 'none'}",
+            ]
+            if "maxRounds" in review:
+                parts.append(f"maxRounds={review['maxRounds']}")
+            parts.append(f"preflight={str(review['requiresCliPreflight']).lower()}")
+            parts.append(f"cliRoles={','.join(esc(r) for r in review['cliRoles']) or 'none'}")
+            lines.append(f"- {esc(review_id)}: " + " ".join(parts))
+        return "\n".join(lines) + "\n"
+
 
 def parse_args():
     cli = argparse.ArgumentParser(prog="resolve-roles.sh", allow_abbrev=False)
@@ -802,6 +1001,8 @@ def parse_args():
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("validate")
     commands.add_parser("dump")
+    summary_parser = commands.add_parser("summary", allow_abbrev=False)
+    summary_parser.add_argument("--format", choices=("json", "text"), default="json")
     for command, name in [("role", "ROLE_ID"), ("slot", "SLOT_NAME"), ("review", "REVIEW_ID")]:
         commands.add_parser(command).add_argument("name", metavar=name)
     cli_roles = commands.add_parser("cli-roles", allow_abbrev=False)
@@ -833,6 +1034,8 @@ def main():
             output = cli_roles_output(entries, args.format)
         elif command == "dump":
             output = json_output(resolver.dump())
+        elif command == "summary":
+            output = resolver.summary_text() if args.format == "text" else json_output(resolver.summary())
         elif command == "validate":
             output = json_output(dict(
                 ok=True,

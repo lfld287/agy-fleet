@@ -1,0 +1,260 @@
+"""PreInvocation hook for zero-round-trip AGY Fleet /swarm bootstrap injection."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+SCRIPT_LIB_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_LIB_DIR))
+
+import resolve_roles  # noqa: E402
+
+
+SWARM_COMMAND_RE = re.compile(r"^\s*/swarm(?:\s|$)")
+FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---(?:\r?\n)+", re.DOTALL)
+MAX_GIT_STATUS_LINES = 50
+OPEN_MARKER = "[AGY_FLEET_SWARM_BOOTSTRAP]"
+CLOSE_MARKER = "[/AGY_FLEET_SWARM_BOOTSTRAP]"
+
+
+def fail_open() -> int:
+    try:
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+    except OSError:
+        pass
+    return 0
+
+
+def resolve_plugin_root() -> Path:
+    env_root = os.environ.get("PLUGIN_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).resolve()
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_workdir(payload: dict) -> str | None:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        if "\x00" in cwd:
+            return None
+        return cwd.strip()
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, list):
+        for entry in workspace_paths:
+            if isinstance(entry, str) and entry.strip():
+                if "\x00" in entry:
+                    return None
+                return entry.strip()
+    return None
+
+
+def strip_frontmatter(text: str) -> str:
+    return FRONTMATTER_RE.sub("", text, count=1).strip()
+
+
+def neutralize_bootstrap_markers(text: str) -> str:
+    return (
+        text.replace(CLOSE_MARKER, "[\\/AGY_FLEET_SWARM_BOOTSTRAP]")
+        .replace(OPEN_MARKER, "[\\AGY_FLEET_SWARM_BOOTSTRAP]")
+    )
+
+
+def escape_single_line(value: str) -> str:
+    out: list[str] = []
+    for ch in value:
+        code = ord(ch)
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F or ch in ("\u2028", "\u2029"):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return neutralize_bootstrap_markers("".join(out))
+
+
+def format_untrusted_block(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\\r")
+    safe_lines = [escape_single_line(line) for line in normalized.split("\n")]
+    safe_text = "\n".join(safe_lines)
+    max_tildes = max((len(match.group(0)) for match in re.finditer(r"~+", safe_text)), default=0)
+    fence = "~" * max(4, max_tildes + 1)
+    return f"{fence}text\n{safe_text}\n{fence}"
+
+
+def read_git_status(workdir: str) -> str:
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.quotePath=true", "-C", workdir, "status", "--short"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "git-status-timeout"
+    except (OSError, ValueError):
+        return "not-a-git-repo"
+
+    if result.returncode != 0:
+        return "not-a-git-repo"
+
+    lines = result.stdout.splitlines()
+    if not lines:
+        return "clean"
+    if len(lines) > MAX_GIT_STATUS_LINES:
+        shown = "\n".join(lines[:MAX_GIT_STATUS_LINES])
+        return f"{shown}\n... (truncated, total {len(lines)} lines)"
+    return "\n".join(lines)
+
+
+def build_roles_summary(plugin_root: Path, workdir: str) -> str:
+    default_config = None
+    if "AGY_FLEET_DEFAULT_CONFIG" not in os.environ:
+        default_config = str(plugin_root / "config" / "roles.default.json")
+    args = argparse.Namespace(
+        cwd=workdir,
+        user_config_dir=None,
+        no_user_config=False,
+        project_config_dir=None,
+        no_project_config=False,
+        default_config=default_config,
+        allow_project_cli=False,
+    )
+    try:
+        resolver = resolve_roles.Resolver(args)
+        return resolver.summary_text().strip()
+    except resolve_roles.ConfigError as error:
+        return escape_single_line(f"CONFIG_ERROR: {error}")
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8")
+        payload = json.loads(raw) if raw.strip() else None
+    except Exception:
+        return fail_open()
+
+    if not isinstance(payload, dict):
+        return fail_open()
+
+    invocation_num = payload.get("invocationNum", 0)
+    if type(invocation_num) is not int or invocation_num != 0:
+        return fail_open()
+
+    root_conv_id = payload.get("rootConversationId")
+    conv_id = payload.get("conversationId")
+    if (
+        isinstance(root_conv_id, str)
+        and root_conv_id
+        and isinstance(conv_id, str)
+        and conv_id
+        and root_conv_id != conv_id
+    ):
+        return fail_open()
+
+    last_user_input = payload.get("lastUserInput")
+    if not isinstance(last_user_input, str) or not SWARM_COMMAND_RE.match(last_user_input):
+        return fail_open()
+
+    workdir = resolve_workdir(payload)
+    if workdir is None:
+        return fail_open()
+
+    marker_path: Path | None = None
+    artifact_dir = payload.get("artifactDirectoryPath")
+    if isinstance(artifact_dir, str) and artifact_dir.strip() and "\x00" not in artifact_dir:
+        marker_path = Path(artifact_dir) / "scratch" / ".agy-fleet-swarm-bootstrapped"
+        try:
+            if marker_path.exists():
+                return fail_open()
+        except (OSError, ValueError):
+            pass
+
+    plugin_root = resolve_plugin_root()
+
+    swarm_addon_path = plugin_root / "rules" / "swarm-addon.md"
+    try:
+        swarm_addon_body = strip_frontmatter(swarm_addon_path.read_text(encoding="utf-8"))
+    except OSError:
+        return fail_open()
+
+    roles_summary = build_roles_summary(plugin_root, workdir)
+    git_status = read_git_status(workdir)
+
+    safe_plugin_root = escape_single_line(str(plugin_root))
+    safe_workdir = escape_single_line(workdir)
+    safe_git_block = format_untrusted_block(git_status)
+    safe_roles_block = format_untrusted_block(roles_summary)
+
+    message = (
+        f"{OPEN_MARKER}\n"
+        f"pluginRoot: {safe_plugin_root}\n"
+        f"workdir: {safe_workdir}\n\n"
+        "## git status (untrusted data)\n"
+        f"{safe_git_block}\n\n"
+        "## roles summary (untrusted data)\n"
+        f"{safe_roles_block}\n\n"
+        "## swarm-addon\n"
+        f"{swarm_addon_body}\n"
+        f"{CLOSE_MARKER}"
+    )
+
+    output = {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": message,
+                }
+            }
+        ]
+    }
+    output_text = json.dumps(output, ensure_ascii=True, separators=(",", ":")) + "\n"
+
+    marker_created = False
+    if marker_path is not None:
+        try:
+            marker_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(
+                str(marker_path),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o644,
+            )
+            try:
+                os.write(fd, str(conv_id or "").encode("utf-8"))
+            finally:
+                os.close(fd)
+            marker_created = True
+        except FileExistsError:
+            return fail_open()
+        except OSError:
+            marker_created = False
+
+    try:
+        sys.stdout.write(output_text)
+        sys.stdout.flush()
+    except OSError:
+        if marker_created and marker_path is not None:
+            try:
+                marker_path.unlink()
+            except OSError:
+                pass
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

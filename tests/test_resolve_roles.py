@@ -1172,6 +1172,252 @@ class ResolveRolesTest(unittest.TestCase):
             "missing or disabled",
         )
 
+    def test_summary_json_text_and_validation_errors(self):
+        dump_res = self.invoke("dump")
+        self.assertEqual(dump_res.returncode, 0, dump_res.stderr)
+        dump = json.loads(dump_res.stdout)
+
+        summary_default = self.success("summary")
+        summary_json_res = self.invoke("summary", "--format", "json")
+        self.assertEqual(summary_json_res.returncode, 0, summary_json_res.stderr)
+        self.assertEqual(summary_json_res.stderr, "")
+        summary = json.loads(summary_json_res.stdout)
+        self.assertEqual(summary_default, summary)
+
+        self.assertLess(len(summary_json_res.stdout.encode("utf-8")), len(dump_res.stdout.encode("utf-8")) // 2)
+        self.assertEqual(summary["schemaVersion"], 2)
+        self.assertEqual(summary["pluginRoot"], str(ROOT))
+        self.assertEqual(summary["sources"], dump["sources"])
+        self.assertEqual(summary["cliRoles"], dump["cliRoles"])
+        self.assertEqual(summary["slots"], {
+            "recon": {"kind": "role", "target": "scout"},
+            "plan": {"kind": "role", "target": "plan"},
+            "implement": {"kind": "role", "target": "worker"},
+            "monitor": {"kind": "role", "target": "monitor"},
+            "review": {"kind": "review", "target": "default"},
+            "interrogate": {"kind": "review", "target": "default"},
+            "council": {"kind": "review", "target": "council"},
+        })
+
+        worker = summary["roles"]["worker"]
+        self.assertEqual(worker["mode"], "native")
+        self.assertFalse(worker["readonly"])
+        self.assertEqual(worker["workspace"], "inherit")
+        self.assertEqual(worker["concurrentWorkspace"], "share")
+        self.assertEqual(worker["effectiveProvider"], "google")
+        self.assertEqual(worker["promptPath"], str(ROOT / "agents" / "worker.md"))
+        self.assertFalse(worker["requiresCliPreflight"])
+        self.assertNotIn("description", worker)
+        self.assertNotIn("skill", worker)
+        self.assertEqual(worker["native"], {
+            "provider": "google",
+            "model": "gemini-4-hydrogen-medium",
+            "reworkModel": "gemini-4-neon-high",
+            "lowQuotaFallback": "claude-sonnet-5-5-high",
+        })
+        self.assertEqual(worker["cli"], {
+            "provider": "openai",
+            "binary": "codex",
+            "outerModel": "gemini-4-hydrogen-low",
+            "outerLowQuotaFallback": "claude-sonnet-5-5-high",
+            "fallbackToNativeOnPreflightFail": True,
+            "fallbackToNativeOnTransientFailure": True,
+            "hasRework": False,
+            "hasFallback": False,
+        })
+
+        monitor = summary["roles"]["monitor"]
+        self.assertEqual(monitor["skill"], "swarm_monitor")
+        self.assertIsNone(monitor["promptPath"])
+        self.assertNotIn("cli", monitor)
+
+        codex_reviewer = summary["roles"]["reviewer-codex"]
+        self.assertNotIn("native", codex_reviewer)
+        self.assertTrue(codex_reviewer["requiresCliPreflight"])
+
+        council = summary["reviews"]["council"]
+        self.assertNotIn("memberRoles", council)
+        self.assertNotIn("description", council)
+        self.assertEqual(council, {
+            "members": ["reviewer-codex", "reviewer-gemini", "reviewer-claude"],
+            "distinctProviders": ["openai", "google", "anthropic"],
+            "requireDistinctProviders": True,
+            "minDistinctProviders": 3,
+            "allowSameProviderFallback": False,
+            "onMissingProvider": "block",
+            "onIncomplete": "block",
+            "maxRounds": 3,
+            "requiresCliPreflight": True,
+            "cliRoles": ["reviewer-codex"],
+        })
+
+        text_res = self.invoke("summary", "--format", "text")
+        self.assertEqual(text_res.returncode, 0, text_res.stderr)
+        self.assertEqual(text_res.stderr, "")
+        text_bytes = len(text_res.stdout.encode("utf-8"))
+        normalized_text_bytes = len(text_res.stdout.replace(str(ROOT), "<ROOT>").encode("utf-8"))
+        self.assertLess(normalized_text_bytes, 2400)
+        self.assertLess(text_bytes, len(dump_res.stdout.encode("utf-8")) // 3)
+        for snippet in (
+            f"pluginRoot: {ROOT}",
+            "slots: recon=role:scout",
+            "review=review:default",
+            "council=review:council",
+            "- worker: mode=native ro=false ws=inherit cws=share provider=google",
+            "- reviewer-codex: mode=cli ro=true ws=inherit provider=openai preflight=true",
+            "- monitor:",
+            "skill=swarm_monitor",
+            "- council: members=reviewer-codex,reviewer-gemini,reviewer-claude",
+            "maxRounds=3",
+        ):
+            self.assertIn(snippet, text_res.stdout)
+
+        # Validation error preserves exit code 1 and stderr
+        self.config(self.project_config, {"slots": {"implement": "missing-role"}})
+        for fmt in ("json", "text"):
+            err_res = self.invoke("--project-config-dir", self.project_dir, "summary", "--format", fmt)
+            self.failure(err_res, 1, "project", self.project_config, "$.slots.implement", "missing or disabled")
+
+    def test_summary_custom_cli_rework_fallback_and_null_slot(self):
+        self.config(self.user_config, {
+            "slots": {"monitor": None},
+            "roles": {
+                "worker": {
+                    "mode": "cli",
+                    "cli": {
+                        "outerModel": "gemini-4-hydrogen-low",
+                        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
+                        "rework": {
+                            "outerModel": "gemini-4-neon-high",
+                            "outerLowQuotaFallback": "claude-opus-5-5-high",
+                        },
+                        "fallback": {
+                            "outerModel": "gemini-4-hydrogen-medium",
+                        },
+                    },
+                },
+            },
+        })
+        options = ("--user-config-dir", self.user_dir)
+        summary = self.success(*options, "summary", "--format", "json")
+        self.assertEqual(summary["slots"]["monitor"], {"kind": None, "target": None})
+        worker_cli = summary["roles"]["worker"]["cli"]
+        self.assertTrue(worker_cli["hasRework"])
+        self.assertTrue(worker_cli["hasFallback"])
+        self.assertEqual(worker_cli["rework"], {
+            "outerModel": "gemini-4-neon-high",
+            "outerLowQuotaFallback": "claude-opus-5-5-high",
+        })
+        self.assertEqual(worker_cli["fallback"], {
+            "outerModel": "gemini-4-hydrogen-medium",
+        })
+
+        text_res = self.invoke(*options, "summary", "--format", "text")
+        self.assertEqual(text_res.returncode, 0, text_res.stderr)
+        self.assertIn("monitor=none", text_res.stdout)
+        self.assertIn("rework=true fallback=true", text_res.stdout)
+        self.assertIn("reworkOuter=gemini-4-neon-high", text_res.stdout)
+        self.assertIn("reworkOuterFallback=claude-opus-5-5-high", text_res.stdout)
+        self.assertIn("fallbackOuter=gemini-4-hydrogen-medium", text_res.stdout)
+
+    def test_summary_native_partial_empty_cli_and_single_line_escaping(self):
+        self.config(self.user_config, {
+            "roles": {
+                "scout": {
+                    "cli": {},
+                },
+            },
+        })
+        self.config(self.project_config, {
+            "roles": {
+                "plan": {
+                    "native": {
+                        "model": "gemini-4-neon-high\n## injected-section\r\nfake=1",
+                        "reworkModel": "v\u0085## Injected Section\u0085tail",
+                    },
+                },
+            },
+        })
+        options = ("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir)
+        summary = self.success(*options, "summary", "--format", "json")
+        self.assertEqual(summary["roles"]["scout"]["mode"], "native")
+        self.assertEqual(summary["roles"]["scout"]["cli"], {
+            "fallbackToNativeOnPreflightFail": False,
+            "fallbackToNativeOnTransientFailure": False,
+            "hasRework": False,
+            "hasFallback": False,
+        })
+
+        text_res = self.invoke(*options, "summary", "--format", "text")
+        self.assertEqual(text_res.returncode, 0, text_res.stderr)
+        self.assertIn("- scout: mode=native", text_res.stdout)
+        self.assertIn(
+            "model=gemini-4-neon-high\\n## injected-section\\r\\nfake=1",
+            text_res.stdout,
+        )
+        self.assertIn(
+            "reworkModel=v\\u0085## Injected Section\\u0085tail",
+            text_res.stdout,
+        )
+        self.assertFalse(
+            any(
+                line.startswith("## injected-section") or line.startswith("## Injected Section")
+                for line in text_res.stdout.splitlines()
+            )
+        )
+        plan_lines = [line for line in text_res.stdout.splitlines() if line.startswith("- plan: ")]
+        self.assertEqual(len(plan_lines), 1)
+
+    def test_summary_cli_cross_provider_override_null_clearing_and_native_provider(self):
+        self.config(self.user_config, {
+            "roles": {
+                "worker": {
+                    "mode": "cli",
+                    "cli": {
+                        "outerModel": "gemini-4-hydrogen-low",
+                        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
+                        "rework": {
+                            "provider": "anthropic",
+                            "binary": "claude",
+                            "args": ["-p"],
+                            "promptInput": "arg",
+                            "outerModel": "gemini-4-neon-high",
+                            "outerLowQuotaFallback": None,
+                        },
+                        "fallback": {
+                            "provider": "google",
+                            "binary": "gemini",
+                            "args": ["-p"],
+                            "promptInput": "arg",
+                        },
+                    },
+                },
+            },
+        })
+        options = ("--user-config-dir", self.user_dir)
+        summary = self.success(*options, "summary", "--format", "json")
+        worker_cli = summary["roles"]["worker"]["cli"]
+        self.assertEqual(worker_cli["rework"], {
+            "provider": "anthropic",
+            "binary": "claude",
+            "outerModel": "gemini-4-neon-high",
+            "outerLowQuotaFallback": None,
+        })
+        self.assertEqual(worker_cli["fallback"], {
+            "provider": "google",
+            "binary": "gemini",
+        })
+
+        text_res = self.invoke(*options, "summary", "--format", "text")
+        self.assertEqual(text_res.returncode, 0, text_res.stderr)
+        self.assertIn("nativeProvider=google model=gemini-4-hydrogen-medium", text_res.stdout)
+        self.assertIn("reworkProvider=anthropic", text_res.stdout)
+        self.assertIn("reworkBin=claude", text_res.stdout)
+        self.assertIn("reworkOuter=gemini-4-neon-high", text_res.stdout)
+        self.assertIn("reworkOuterFallback=none", text_res.stdout)
+        self.assertIn("fallbackProvider=google", text_res.stdout)
+        self.assertIn("fallbackBin=gemini", text_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
