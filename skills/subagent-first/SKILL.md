@@ -55,11 +55,11 @@ disable-model-invocation: true
 
 ## 四、审查门禁、验收、逐块回退、独占提交与清理
 
-- **Review Gate** 派发前判定，验收发现风险可补派。局部、常规或有自动化测试／构建兜底的改动默认不审。高风险、复杂、涉及核心逻辑或接口、安全、并发、迁移、需验证的行为缺少自动验证，或用户要求时，按 `slots.review` 并行派独立只读成员交叉核验（`slots.plan` 同理支持 `kind == "role"` 单角色或 `kind == "review"` 多成员设计组）。用户显式指定某种外部 CLI 审查时按 `resolve-roles.sh role <id>` 或自定义 `review <id>` 解析派发，显式 `council` 时用 `slots.council`，对抗审查用 `slots.interrogate`。用户显式锁定单一路审查或槽位解析为 `kind == "role"` 时，仅派该单只读角色；若场景要求异构覆盖，须标 `未审完:`（或按第五节阻断）。派发 `reviewer` 时须明确以 diff 及受影响局部上下文为主，避免整文件无差别通读导致上下文膨胀到 300K–400K。所有审查均重点防范无运行时证据的防御兜底（多余空值检查、异常吞咽、假想分支、过度包装）。实现与审查均只向 `@coordinator [done]` 交接。
+- **Review Gate** 派发前判定，验收发现风险可补派。局部、常规或有自动化测试／构建兜底的改动默认不审。高风险、复杂、涉及核心逻辑或接口、安全、并发、迁移、需验证的行为缺少自动验证，或用户要求时，按 `slots.review` 并行派独立只读成员交叉核验（`slots.plan` 同理支持 `kind == "role"` 单角色或 `kind == "review"` 多成员设计组）。用户显式指定某种外部 CLI 审查时按 `resolve-roles.sh role <id>` 或自定义 `review <id>` 解析派发，显式 `council` 时用 `slots.council`，对抗审查用 `slots.interrogate`。用户显式锁定单一路审查或槽位解析为 `kind == "role"` 时，仅派该单只读角色；若场景要求异构覆盖，须标 `未审完:`（或按第五节阻断）。派发 `reviewer` 时须明确以 diff 及受影响局部上下文为主，避免整文件无差别通读导致上下文膨胀到 300K–400K。实现与审查均只向 `@coordinator [done]` 交接。
 - 当 `slot` 返回 `kind == "review"` 时，按 `reviews.*` 的 `members` 与解析后的 `memberRoles` 派发，按 `requireDistinctProviders` 和 `minDistinctProviders` 核对实际审查的提供商覆盖，CLI 成员以结果摘要中的生效 `provider` 为准，回退受 `allowSameProviderFallback` 约束；出现缺家或未审完时分别按 `onMissingProvider` 和 `onIncomplete` 处理（见第五节），复审遵守 `maxRounds` 及下述返工限制。当 `slot` 返回 `kind == "role"` 时，无 `review.memberRoles` / `review.onIncomplete`，直接按单个只读 `role` 派发。
-- 区分「已返回／待验收」「未通过」「已完成」。核验实际 diff、指定命令真实退出码与输出或人工证据。并发写先合入主工作区再复验总 diff，按需派审。**Gemini 防御性复核门禁**：Coordinator 汇总审查时必须逐条判断**是否值得做**；尤其对任一审查方（含经外部 CLI 运行的 GPT 审查方，如 `gpt-6.2-astra`），因 GPT 审查方防御倾向强，其提出的每一条阻塞项或建议项在进入返工前，**必须由 Gemini（Coordinator，必要时结合 `reviewer-gemini`）做反过度防御判断与「是否值得做」裁决**——逐条核验真实运行时触发路径、实际风险收益与新增复杂度/维护成本；对假想边界、无实证空值/兜底保护、过度包装或低 ROI 项直接驳回并记录理由，禁止原样照单派返工。公共接口或行为边界有分歧时交用户拍板。只派 `worker` 修复经裁决有实证且值得做的阻塞项，解决后复验。
+- 区分「已返回／待验收」「未通过」「已完成」。核验实际 diff、指定命令真实退出码与输出或人工证据。并发写先合入主工作区再复验总 diff，按需派审。汇总审查结论时核验事实与证据，公共接口或行为边界有分歧时交用户拍板。只派 `worker` 修复经确认的阻塞项，解决后复验。
 - 越界先问理由，按基线逐块回退，禁整文件回退。归属不清则保留并请用户决定。回退后复核改动并重跑验证。
-- 非审查收口返工（如同因卡死或未推进）确认停写后，单任务最多重试 1 次，仍失败即停止并上报。非 `council`/`polish` 审查已有实证推进、只剩经裁决值得修的独立审查局部阻塞项时，单任务另给最多 1 次审查收口返工，不占前述重试额度。收口后仍有任意阻塞项、未推进或复验失败即停止并上报。显式 `council` 或 `polish` 多轮闭环按各自技能（[`../council/SKILL.md`](../council/SKILL.md)、[`../polish/SKILL.md`](../polish/SKILL.md)）的轮次上限执行，其间未推进或复验失败仍受前述非审查返工 1 次上限约束。两类额度均为单任务累计上限，互不挪用，错误变化、新增阻塞项、刷新基线或切换模型均不重置额度。返工 brief 带当前有效基线。
+- 非审查收口返工（如同因卡死或未推进）确认停写后，单任务最多重试 1 次，仍失败即停止并上报。非 `council`/`polish` 审查已有实证推进、只剩独立审查局部阻塞项时，单任务另给最多 1 次审查收口返工，不占前述重试额度。收口后仍有任意阻塞项、未推进或复验失败即停止并上报。显式 `council` 或 `polish` 多轮闭环按各自技能（[`../council/SKILL.md`](../council/SKILL.md)、[`../polish/SKILL.md`](../polish/SKILL.md)）的轮次上限执行，其间未推进或复验失败仍受前述非审查返工 1 次上限约束。两类额度均为单任务累计上限，互不挪用，错误变化、新增阻塞项、刷新基线或切换模型均不重置额度。返工 brief 带当前有效基线。
 - 同目标返工默认复用原成员；若原成员上下文已趋近或超过 `150K–200K` 健康上限、冗杂/约束混淆或压缩丢失关键信息，则按第三节独立生命周期原则新建成员接续（带最新基线）。
 - Native 返工复用原成员时保持原角色、成员名与工作区，必要时用 `swarm{action:"model", name, model}` 原地切到 `native.reworkModel`，省略时用 `native.model`。
 - CLI 返工复用原成员时唤醒原成员并沿用原 `ROLE_ID`。任务若已切到 `fallback`，brief 继续用 `CLI_PROFILE: fallback`，不切回已失败的 profile；否则指定 `CLI_PROFILE: rework`。未配置 `cli.rework` 时，runner 沿用基础 `cli`（`effectiveProfile: default`）。有 `cli.rework` 且 `(ROLE_ID, rework)` 尚未通过会话预检时，先用 `--profile rework` 预检，失败按第二节处理。若生效的 `outerModel` 与当前外层模型不同，Coordinator 用 `swarm{action:"model", name, model}` 原地切换。
@@ -91,7 +91,7 @@ disable-model-invocation: true
 3. **先减后加。** 先删死代码、单调用方包装与孤儿引用，再在更简单的结构上构建。
 4. **降低读者认知负担。** 控制调用层数与隐式状态，缩小可变作用域，拆成可验证的小单元逐个推进。
 5. **用实证验收。** 用真实运行界面或产物证明有效。编译通过、lint 或单测都不足以独立验收运行行为。
-6. **修复根因。** 沿症状回溯到系统首次出错点并修复，无运行时证据支撑的防御兜底一律回滚。
+6. **修复根因。** 沿症状回溯到系统首次出错点并修复。
 7. **范围内可逆工作自主推进。** 改变公共接口、扩大影响面或执行不可逆操作前，停下请用户拍板。
 8. **诚实说 No。** 发现前提错误、需求矛盾或无证据声称时，直接反驳并给出真实判断。
 
