@@ -1,7 +1,7 @@
 ---
 name: subagent-first
 description: >-
-  顶层 Coordinator 的 Swarm 协调手册，涵盖生效角色配置、外部 CLI 预检、写前基线、审查验收与故障恢复。
+  顶层 Coordinator 的 Swarm 协调手册，涵盖生效角色配置、外部 CLI 预检、审查验收与故障恢复。
 disable-model-invocation: true
 ---
 
@@ -37,30 +37,29 @@ disable-model-invocation: true
 用户可在 `roles.json` 增加、移除或覆盖角色，移除后同步调整引用。自定义角色 ID 可直接通过 `role <id>` 解析并派发。用户显式指定某种外部 CLI 审查（如 `codex`、`pi`、`omp`、`claude`）时，不再通过固定槽位，而是直接按 `resolve-roles.sh role <id>` 或自定义 `review <id>` 解析派发。
 
 - 按解析结果中的 `mode`（`"native"` | `"cli"`）、`readonly`、`workspace` 派发，并发写优先用已配置的 `concurrentWorkspace`，只用 `share` / `branch` 隔离写入。Native 派发显式传 `native.model`。CLI 派发按 `CLI_PROFILE`（`default` | `rework` | `fallback`）显式传生效 profile 的 `outerModel` 作为薄 Swarm 外层模型；未覆写时沿用基础 `cli.outerModel`（内置角色用 `gemini-4-hydrogen-low`）。切换 profile 时同步调整外层模型。外层调用 `<PLUGIN_ROOT>/scripts/run-cli.sh --profile <profile>` 驱动内层 CLI，runner 和外层均不得自行重试或切换 profile。型号不可用时先用 `swarm{action:"models"}` 核对并报告，低配额按第五节切换。成员名使用小写 `[a-z0-9_-]`，最长 24 字符。
-- Brief 开头附非空的 `promptPath` 绝对路径，并要求成员先读该文件。写明 `执行模式: CLI` 或 `执行模式: Native`。`recon`（`scout`）仅限本地与远端均严格只读的侦察、取证与纯只读复现；所有会改变本地或远端状态的任务（包括非只读诊断/压测、在 `/tmp` 或远端写一次性脚本/preload、临时实验构建等，即使不修改本地仓库代码）均须按 `implement`（`worker`）生效模式派发，并在 brief 中明确远端或 `/tmp` 授权范围；若要求本地仓库零改动，须在验收时用 `git status` / `git diff` 核对无改动。CLI 模式另填 `ROLE_ID`、`PLUGIN_ROOT` 和可选的 `CLI_PROFILE: <profile>`（省略时为 `default`），写入任务附 `--baseline-json`（仅允许 `gitCleanHead`、`fileSha1`、`plannedNew` 三个键，未知键会被 `run-cli.sh` 以退出码 `2` 拒绝）及可选 `--add-dir` / `--timeout`，外层隔离写先 `pwd` 取 `--cwd`。
+- Brief 开头附非空的 `promptPath` 绝对路径，并要求成员先读该文件。写明 `执行模式: CLI` 或 `执行模式: Native`。`recon`（`scout`）仅限本地与远端均严格只读的侦察、取证与纯只读复现；所有会改变本地或远端状态的任务（包括非只读诊断/压测、在 `/tmp` 或远端写一次性脚本/preload、临时实验构建等，即使不修改本地仓库代码）均须按 `implement`（`worker`）生效模式派发，并在 brief 中明确远端或 `/tmp` 授权范围；若要求本地仓库零改动，须在验收时用 `git status` / `git diff` 核对无改动。CLI 模式另填 `ROLE_ID`、`PLUGIN_ROOT` 和可选的 `CLI_PROFILE: <profile>`（省略时为 `default`），写入任务按需附可选 `--add-dir` / `--timeout`，外层隔离写先 `pwd` 取 `--cwd`。
 - 解析结果的 `requiresCliPreflight` 为真时，在派发前对每个实际使用的 CLI 角色（`cliRoles`）或审查组执行只读预检：运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' (--role <ROLE_ID> | --review <REVIEW_ID> | --all) [--profile <profile>]`。`--profile` 支持 `default`（缺省）、`rework`、`fallback`、`all`；按 `slot` 返回的 `kind` 分支预检：`kind == "role"` 时传 `--role <role.id>`，`kind == "review"` 时传 `--review <review.id>`（均不可直接传槽位名）。退出码语义：`0` 通过、`1` 预检或配置失败、`2` 参数错误或显式指定的角色未配置 fallback、`3` 缺失或已禁用、`127` 找不到可执行文件（生效 profile 的 `binary` 及 `fallbackBinaries`）。显式使用 `--role <ROLE_ID> --profile fallback` 时，若该角色未配置 `cli.fallback`，退出 `2`。批量使用 `--review <REVIEW_ID>` 或 `--all` 搭配 `--profile fallback` 时，只预检目标范围内已配置 `cli.fallback` 的 CLI 角色，跳过未配置的角色；若没有符合条件的角色，输出跳过提示并退出 `0`。同会话按 `(ROLE_ID, profile)` 缓存通过结果，切到未检组合、报错或环境变化时重检。跳过的角色不得记入 `(ROLE_ID, fallback)` 预检通过缓存。
 - 预检失败先报告具体缺项与退出码，再按顺序处理：① 已配置 `cli.fallback`、当前未在用 `fallback`，且用户未锁定主工具/主模型时，先运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' --role <ROLE_ID> --profile fallback`；通过后在 brief 指定 `CLI_PROFILE: fallback`，让 runner 用 `--profile fallback`，并按生效的 `outerModel` 切换外层模型。② 没有可用的 CLI fallback 时，仅当 `cli.fallbackToNativeOnPreflightFail` 为真、有 `native` 配置且用户未锁定 CLI 执行模式时才改走 Native。审查回退均须满足第四、五节的提供商约束；无可用回退时停止派发该角色并报告，显式指定的 CLI 审查或 `council` 缺少所需成员时停止该轮派发。显式选择 Native 时免外部 CLI 预检。
 
-## 三、拆步派发、并行协作、轻量基线与自包含 Brief
+## 三、拆步派发、并行协作与自包含 Brief
 
 - 开局用 `swarm{action:"title"}` 命名；若环境提供 `swarm_pane`，则其与 `narrator` 互斥；若 `swarm{action:"add"}` 返回 `open_board`，首轮回复末行原样贴出最新 `open_board`。
 - **各环节跳过条件**：简单明确、边界清晰的改动由 Coordinator 直接拆解并派 `worker`（单文件小改亦须由 `worker` 执行，不代写，但**无需一律先派 `scout` 或 `plan`**）；`plan`（尤其是配置为多成员如 `plan-dual` 时）仅在需求有歧义、跨边界结构定型或需要复杂拆解时才派。局部、常规或有自动化测试／构建兜底的改动默认不派 `reviewer`（详见第四节 Review Gate）。
 - **按上下文负担拆分与单目标原则**：由 `plan` 或 Coordinator 逐项评估**阅读范围、背景与依赖、实现复杂度、验证与返工成本**，按文件、模块或职责等语义边界拆分，让每名 `worker` 聚焦**一个内聚且可独立验收的目标**，**单成员上下文尽量控在 `<150K–200K`**，不为了省冷启动把多个常规切片硬塞给同一 `worker` 堆到 300K–400K（多轮缓存重放反而更费），为验证与返工留足余量。不按行数机械切分；负担过重就重拆，不砍范围或测试；严禁整包丢给单个 `worker`，禁跨函数/符号硬切。本身已内聚轻量或原子不可分的变更自然作为一个单元，无需强拆。
 - **休眠前进度汇报**：不强制维护 `update_steps`/待办清单。**Coordinator 每次休眠前（调用 `swarm_wait` 或结束本轮等待成员返回前），若有新进展或状态变化，须向用户简明汇报进度（标明已完成、进行中与尚未验收）；无新进展则不重复汇报**。
-- **独立生命周期与并发调度**：`waiting` 不清空历史——**常规切片仍保持独立新 `worker`**，不把多个常规切片轮番塞给同一旧 `worker` 以免上下文滚到 300K–400K。除同目标返工或补证外，仅当串行微切片同时满足「原成员上下文仍轻量（如 ≤60K）+ 目标文件强重叠 + 后续为极短尾收尾/补修/复验（预期 ≤6–8 轮）+ 无长时间空等（缓存仍热）」时，允许温热复用原 `worker`；换目标、需独立视角、上下文趋重/冗杂/约束混淆或压缩丢关键信息时新建成员。同波次无依赖且无同文件重叠的切片可同轮并行 `add`（隔离写用 `share`/`branch`，合入后复验总 diff）；有依赖或同文件切片严格串行，验收并刷新基线后再派下一步，同文件禁并发写。首轮 `add` 后等 `@coordinator` 唤醒，后续用 `swarm_wait{since}`，禁轮询。`#seq` 引用前文，需唤醒才 `@name`。
+- **独立生命周期与并发调度**：`waiting` 不清空历史——**常规切片仍保持独立新 `worker`**，不把多个常规切片轮番塞给同一旧 `worker` 以免上下文滚到 300K–400K。除同目标返工或补证外，仅当串行微切片同时满足「原成员上下文仍轻量（如 ≤60K）+ 目标文件强重叠 + 后续为极短尾收尾/补修/复验（预期 ≤6–8 轮）+ 无长时间空等（缓存仍热）」时，允许温热复用原 `worker`；换目标、需独立视角、上下文趋重/冗杂/约束混淆或压缩丢关键信息时新建成员。同波次无依赖且无同文件重叠的切片可同轮并行 `add`（隔离写用 `share`/`branch`，合入后复验总 diff）；有依赖或同文件切片严格串行，验收后再派下一步，同文件禁并发写。首轮 `add` 后等 `@coordinator` 唤醒，后续用 `swarm_wait{since}`，禁轮询。`#seq` 引用前文，需唤醒才 `@name`。
 - Brief 自包含最新需求、验收标准、允许与禁止路径、关键事实、绝对工作区路径与 `cwd`、交付物、指定验证命令或人工判据、默认 10 分钟软期限。Coordinator 已知文件位置时，尽量在 brief 中给出精确 `path:line` 与符号范围，避免下游跨成员重复整文件盲读。
 - Brief 写明审查判定、统一向 `@coordinator [done]` 交接、禁二次派活、禁 Git 提交推送、禁顺手重构，并要求成员回报精炼（结论 + `path:line` + 关键摘要，禁在面板贴整段 diff 或大段日志），压低 `coordinator` 上下文与面板广播膨胀。额外改动须先报理由获批。
-- 干净 Git 用 `GIT_OPTIONAL_LOCKS=0 git status --porcelain` 成功且输出为空、`GIT_OPTIONAL_LOCKS=0 git rev-parse HEAD` 的完整 SHA 和允许路径作为 HEAD 中可读已跟踪文件的基线。可自行采集，无需单派 `scout`。
-- 脏 Git 中，已有允许的已跟踪文件记 `shasum -a 1`，或同时附完整 `HEAD` SHA 和能证明当前状态的 `GIT_OPTIONAL_LOCKS=0 git diff HEAD --no-ext-diff --no-textconv` 输出。未跟踪文件（含忽略文件）及非 Git 目录中的已有允许文件统一记 `shasum -a 1`。标记「拟新建」，由 `worker` 写前确认不存在。单机改后升级先披露未提交现场，再采当前态基线。基线缺失、不全或失效时禁止派发写入，`worker` 在实际工作区重核。
+- 单机改后升级先披露未提交现场。
 
 ## 四、审查门禁、验收、逐块回退、独占提交与清理
 
 - **Review Gate** 派发前判定，验收发现风险可补派。局部、常规或有自动化测试／构建兜底的改动默认不审。高风险、复杂、涉及核心逻辑或接口、安全、并发、迁移、需验证的行为缺少自动验证，或用户要求时，按 `slots.review` 并行派独立只读成员交叉核验（`slots.plan` 同理支持 `kind == "role"` 单角色或 `kind == "review"` 多成员设计组）。用户显式指定某种外部 CLI 审查时按 `resolve-roles.sh role <id>` 或自定义 `review <id>` 解析派发，显式 `council` 时用 `slots.council`，对抗审查用 `slots.interrogate`。用户显式锁定单一路审查或槽位解析为 `kind == "role"` 时，仅派该单只读角色；若场景要求异构覆盖，须标 `未审完:`（或按第五节阻断）。派发 `reviewer` 时须明确以 diff 及受影响局部上下文为主，避免整文件无差别通读导致上下文膨胀到 300K–400K。实现与审查均只向 `@coordinator [done]` 交接。
 - 当 `slot` 返回 `kind == "review"` 时，按 `reviews.*` 的 `members` 与解析后的 `memberRoles` 派发，按 `requireDistinctProviders` 和 `minDistinctProviders` 核对实际审查的提供商覆盖，CLI 成员以结果摘要中的生效 `provider` 为准，回退受 `allowSameProviderFallback` 约束；出现缺家或未审完时分别按 `onMissingProvider` 和 `onIncomplete` 处理（见第五节），复审遵守 `maxRounds` 及下述返工限制。当 `slot` 返回 `kind == "role"` 时，无 `review.memberRoles` / `review.onIncomplete`，直接按单个只读 `role` 派发。
 - 区分「已返回／待验收」「未通过」「已完成」。核验实际 diff、指定命令真实退出码与输出或人工证据。并发写先合入主工作区再复验总 diff，按需派审。汇总审查结论时核验事实与证据，公共接口或行为边界有分歧时交用户拍板。只派 `worker` 修复经确认的阻塞项，解决后复验。
-- 越界先问理由，按基线逐块回退，禁整文件回退。归属不清则保留并请用户决定。回退后复核改动并重跑验证。
-- 非审查收口返工（如同因卡死或未推进）确认停写后，单任务最多重试 1 次，仍失败即停止并上报。非 `council`/`polish` 审查已有实证推进、只剩独立审查局部阻塞项时，单任务另给最多 1 次审查收口返工，不占前述重试额度。收口后仍有任意阻塞项、未推进或复验失败即停止并上报。显式 `council` 或 `polish` 多轮闭环按各自技能（[`../council/SKILL.md`](../council/SKILL.md)、[`../polish/SKILL.md`](../polish/SKILL.md)）的轮次上限执行，其间未推进或复验失败仍受前述非审查返工 1 次上限约束。两类额度均为单任务累计上限，互不挪用，错误变化、新增阻塞项、刷新基线或切换模型均不重置额度。返工 brief 带当前有效基线。
-- 同目标返工默认复用原成员；若原成员上下文已趋近或超过 `150K–200K` 健康上限、冗杂/约束混淆或压缩丢失关键信息，则按第三节独立生命周期原则新建成员接续（带最新基线）。
+- 越界先问理由，按 diff 逐块回退，禁整文件回退。归属不清则保留并请用户决定。回退后复核改动并重跑验证。
+- 非审查收口返工（如同因卡死或未推进）确认停写后，单任务最多重试 1 次，仍失败即停止并上报。非 `council`/`polish` 审查已有实证推进、只剩独立审查局部阻塞项时，单任务另给最多 1 次审查收口返工，不占前述重试额度。收口后仍有任意阻塞项、未推进或复验失败即停止并上报。显式 `council` 或 `polish` 多轮闭环按各自技能（[`../council/SKILL.md`](../council/SKILL.md)、[`../polish/SKILL.md`](../polish/SKILL.md)）的轮次上限执行，其间未推进或复验失败仍受前述非审查返工 1 次上限约束。两类额度均为单任务累计上限，互不挪用，错误变化、新增阻塞项或切换模型均不重置额度。
+- 同目标返工默认复用原成员；若原成员上下文已趋近或超过 `150K–200K` 健康上限、冗杂/约束混淆或压缩丢失关键信息，则按第三节独立生命周期原则新建成员接续。
 - Native 返工复用原成员时保持原角色、成员名与工作区，必要时用 `swarm{action:"model", name, model}` 原地切到 `native.reworkModel`，省略时用 `native.model`。
 - CLI 返工复用原成员时唤醒原成员并沿用原 `ROLE_ID`。任务若已切到 `fallback`，brief 继续用 `CLI_PROFILE: fallback`，不切回已失败的 profile；否则指定 `CLI_PROFILE: rework`。未配置 `cli.rework` 时，runner 沿用基础 `cli`（`effectiveProfile: default`）。有 `cli.rework` 且 `(ROLE_ID, rework)` 尚未通过会话预检时，先用 `--profile rework` 预检，失败按第二节处理。若生效的 `outerModel` 与当前外层模型不同，Coordinator 用 `swarm{action:"model", name, model}` 原地切换。
 - Coordinator 验收后独占 `git add -- <明确路径>` 和 `git commit`。未授权不得 `push`。
@@ -72,12 +71,12 @@ disable-model-invocation: true
 - 宿主、沙箱、权限或网络等环境阻塞时，外层和 Coordinator 禁止代劳或静默切 Native 绕过限制。上报原始报错、卡点、停写状态、现场残留和选项，等用户拍板。未授权不清理。
 - 低配额时，Coordinator 优先用 `swarm{action:"model", name, model}` 原地切到已配置的 `native.lowQuotaFallback` 或当前生效 CLI profile 的 `outerLowQuotaFallback` 并告知用户。CLI profile 未覆写时沿用基础 `cli.outerLowQuotaFallback`，显式 `null` 则清除。外层切换不改变 `ROLE_ID`、内层 profile、CLI 或提供商。Native 审查成员切换前按 `native.lowQuotaFallbackProvider` 核对切换后的覆盖。只有 `allowSameProviderFallback` 明确为真时才可用已由其他成员覆盖的提供商兜底，且仍须满足适用的提供商数量门槛。无法确认或满足覆盖时按缺家处理。
 - 缺家时执行 `onMissingProvider`，成员失败、证据不全或未覆盖指定范围时执行 `onIncomplete`。`block` 停下交用户决定，`mark-incomplete` 保留已有获授权结果并标 `未审完:`，说明缺项和原因。两种情况下均不得按完整通过放行，也不得静默替换成员。显式 `council` 另按其[收敛规则](../council/SKILL.md) 执行。
-- CLI 内层故障时，先确认进程退出和停写，核对 `AGY_FLEET_CLI_RESULT_JSON`（`profile`、`effectiveProfile`、`provider`、`exitCode`、`timedOut`、`emptyOutput`）并由 Coordinator 通过 `git status` / `git diff` 只读核对工作区残留，如实报告实际退出码与报错。只读审查失败、超时、空输出或违反只读要求，必须标 `未审完:`，严禁外层代审或代写。工作区存在相对基线的残留改动时，立即保留现场并报告，禁止任何回退。环境阻塞按本节首条处理。
-- 仅当经 `git status` / `git diff`（或非 Git 目录核对）确认相对基线零改动，并确认是配额、限流、登录失效或服务暂不可用等瞬时故障而非环境阻塞时，Coordinator 才能按顺序回退：① 已配置 `cli.fallback`、当前未在用 `fallback`，且用户未锁定主工具/主模型时，按第二节预检 `--profile fallback`，通过后切换 brief 和 runner 的 profile，并按需切换外层 `outerModel`。② 没有可用的 CLI fallback 时，仅当 `cli.fallbackToNativeOnTransientFailure` 为真、有 `native` 配置且用户未锁定 CLI 执行模式时，才用 `native.model`（返工优先用 `native.reworkModel`）回退。审查回退须满足提供商覆盖和回退约束，否则按缺家或未审完处理。
+- CLI 内层故障时，先确认进程退出和停写，核对 `AGY_FLEET_CLI_RESULT_JSON`（`profile`、`effectiveProfile`、`provider`、`exitCode`、`timedOut`、`emptyOutput`）并由 Coordinator 通过 `git status` / `git diff` 只读核对工作区残留，如实报告实际退出码与报错。只读审查失败、超时、空输出或违反只读要求，必须标 `未审完:`，严禁外层代审或代写。工作区存在新增残留改动时，立即保留现场并报告，禁止任何回退。环境阻塞按本节首条处理。
+- 仅当经 `git status` / `git diff`（或非 Git 目录核对）确认派发前后无新增改动，并确认是配额、限流、登录失效或服务暂不可用等瞬时故障而非环境阻塞时，Coordinator 才能按顺序回退：① 已配置 `cli.fallback`、当前未在用 `fallback`，且用户未锁定主工具/主模型时，按第二节预检 `--profile fallback`，通过后切换 brief 和 runner 的 profile，并按需切换外层 `outerModel`。② 没有可用的 CLI fallback 时，仅当 `cli.fallbackToNativeOnTransientFailure` 为真、有 `native` 配置且用户未锁定 CLI 执行模式时，才用 `native.model`（返工优先用 `native.reworkModel`）回退。审查回退须满足提供商覆盖和回退约束，否则按缺家或未审完处理。
 
 ## 六、外部接口与汇报规范
 
-- 可选外部增强：显式 Orca 调度在已安装 `orchestration` 时遵循该技能，工作树、终端或单向交接在已安装 `orca-cli` 时遵循该技能。未安装相应技能时按常规处理。仅点名才用 `invoke_subagent` / `run_workflow`，仍守基线、预检、审查及验收，无法精确指定模型时告知。
+- 可选外部增强：显式 Orca 调度在已安装 `orchestration` 时遵循该技能，工作树、终端或单向交接在已安装 `orca-cli` 时遵循该技能。未安装相应技能时按常规处理。仅点名才用 `invoke_subagent` / `run_workflow`，仍守预检、审查及验收，无法精确指定模型时告知。
 - 进度用状态清单，改动用两列表，方案用横向对比表。派发结束注明「尚未验收」。
 - 单轮墙钟 >5 分钟且本轮工具调用 >5 次时，开头各用一句写 `当前需求` / `走过的路` / `现在的状态` / `待你决定`（无则写「无」）。后台等待时间不计。
 - 可选外部增强：最终回复在当前环境已安装 `long-answer-html` 时按该技能分流，未安装则按常规回复。
@@ -99,7 +98,7 @@ disable-model-invocation: true
 
 **按需参考，简单任务不必读。** 仅在复杂、跨边界、高风险或需要特定领域门禁指导时按需读取对应剧本；初始上下文不全量预读八篇。简单明确或未匹配剧本的任务，直接按前六节规程拆解与派发。
 
-剧本只补充做法，不覆盖前六节的授权、写前基线与 Review Gate。Coordinator 按第二节将剧本中的角色引用解析为槽位；轻量单成员或短任务默认不启用 `monitor`，仅在多路并发写或长耗时多阶段接力时按需启用（显式传 `slots.monitor` 解析出的 `native.model`，避免空闲高频轮询累积上百轮）。验收后由 Coordinator 独占 `git add -- <明确路径>` 与 `git commit`。
+剧本只补充做法，不覆盖前六节的授权与 Review Gate。Coordinator 按第二节将剧本中的角色引用解析为槽位；轻量单成员或短任务默认不启用 `monitor`，仅在多路并发写或长耗时多阶段接力时按需启用（显式传 `slots.monitor` 解析出的 `native.model`，避免空闲高频轮询累积上百轮）。验收后由 Coordinator 独占 `git add -- <明确路径>` 与 `git commit`。
 
 | 剧本 | 触发场景 | 路径 |
 |---|---|---|

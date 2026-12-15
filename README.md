@@ -173,8 +173,8 @@ worker/reviewer do not retry or switch profiles on their own.
    execution mode. Otherwise, stop and report.
 3. **Transient inner CLI failure:** verify that the cause is transient (such as
    quota, rate limiting, expired authentication, or temporary service
-   unavailability) and not an environment blocker. Verify zero diff against
-   the baseline via `git status` / `git diff` (or filesystem state in non-Git
+   unavailability) and not an environment blocker. Verify zero new workspace
+   changes relative to pre-dispatch state via `git status` / `git diff` (or filesystem state in non-Git
    directories). If any change is present, preserve the workspace and report
    without falling back. If `cli.fallback` is configured, is not already active, and
    the user did not lock the primary CLI tool/model, preflight it first and
@@ -237,8 +237,7 @@ scripts/run-cli.sh \
   --cwd '<WORKDIR>' \
   [--profile {default,rework,fallback}] \
   [--add-dir '<DIR>' ...] \
-  [--timeout <SEC>] \
-  [--baseline-json '<JSON>']
+  [--timeout <SEC>]
 ```
 
 `--profile {default,rework,fallback}` defaults to `default`. `rework` uses
@@ -246,8 +245,7 @@ base settings if `cli.rework` is absent or `null`; requesting `fallback`
 without configured `cli.fallback` exits `2`. `run-cli.sh` never automatically
 retries or falls back.
 
-`run-cli.sh` resolves the binary, verifies the pre-write baseline (when
-`--baseline-json` is provided), injects Git/non-Git and `--add-dir` flags,
+`run-cli.sh` resolves the binary, injects Git/non-Git and `--add-dir` flags,
 enforces process-group timeouts, detects empty output on `readonly` roles,
 trims oversized output, and emits a trailing machine-readable block
 (read-only enforcement relies on the inner CLI's tool/sandbox constraints, and
@@ -262,18 +260,10 @@ Coordinator verifies actual workspace changes with `git status` / `git diff`):
 (`default` in this example, because `cli.rework` is `null`). `provider` is
 from the effective profile. These are read-only verification fields.
 
-**`--baseline-json` contract:** Only the following three keys are accepted; any
-unknown key is rejected immediately with exit code `2` before launching the
-inner CLI:
-
-- `gitCleanHead`: Full `HEAD` SHA string for clean Git workspaces (`git status --porcelain` must be empty and `HEAD` must match).
-- `fileSha1`: Object mapping relative paths (under `--cwd`; `.` and symlinks are forbidden) to expected SHA-1 hex digests.
-- `plannedNew`: Array of relative paths (`.` forbidden) that must not exist before execution (including dangling symlinks).
-
 Exit codes:
 - `0`: Success
 - `1`: CLI non-zero exit or configuration error
-- `2`: Invalid arguments, requested fallback not configured, or pre-write baseline mismatch (including unknown `--baseline-json` keys)
+- `2`: Invalid arguments or requested fallback not configured
 - `3`: Role missing or disabled
 - `5`: `readonly` role produced empty output (`emptyOutput`; must mark `未审完:`)
 - `124`: Timed out (process group terminated)
@@ -572,7 +562,7 @@ Schema v1 configurations are no longer supported. Update your user and project
 | `resolve-roles.sh codex-profiles` | `resolve-roles.sh cli-roles [--format json\|lines]` |
 | `requiresCodexPreflight` / `codexProfiles` | `requiresCliPreflight` / `cliRoles` |
 | `slots.codexReview` / `reviews.codex` | Resolve directly via `resolve-roles.sh role <id>` or custom `review <id>` |
-| Brief marker `执行模式: Codex` + `PROFILE` / `SANDBOX` | Brief marker `执行模式: CLI` + `ROLE_ID` + `PLUGIN_ROOT` (+ `--baseline-json`) |
+| Brief marker `执行模式: Codex` + `PROFILE` / `SANDBOX` | Brief marker `执行模式: CLI` + `ROLE_ID` + `PLUGIN_ROOT` |
 
 ## Playbooks and engineering skills
 

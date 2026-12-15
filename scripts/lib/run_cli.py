@@ -1,10 +1,9 @@
 """Deterministic CLI preflight and runner for AGY Fleet schemaVersion 2 roles."""
 
 import argparse
-import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -323,7 +322,6 @@ def parse_run_args(argv):
     parser.add_argument("--profile", choices=CLI_PROFILES, default="default")
     parser.add_argument("--add-dir", action="append", default=[], metavar="DIR")
     parser.add_argument("--timeout", type=int, metavar="SEC")
-    parser.add_argument("--baseline-json", metavar="JSON")
     parser.add_argument("--max-output-bytes", type=int, default=DEFAULT_MAX_OUTPUT_BYTES, metavar="N")
     return parser.parse_args(argv)
 
@@ -348,114 +346,6 @@ def detect_git_worktree(workdir):
         return False
     return result.returncode == 0 and result.stdout.strip() == "true"
 
-
-ALLOWED_BASELINE_KEYS = frozenset({"gitCleanHead", "fileSha1", "plannedNew"})
-
-
-def validate_safe_relpath(relpath, field_name):
-    if type(relpath) is not str or not relpath:
-        raise ValueError(f"{field_name} path must be a nonempty string")
-    if os.path.isabs(relpath) or "\\" in relpath:
-        raise ValueError(f"{field_name} path must be relative POSIX path: {relpath!r}")
-    parsed = PurePosixPath(relpath)
-    parts = parsed.parts
-    if ".." in parts:
-        raise ValueError(f"{field_name} path cannot contain '..': {relpath!r}")
-    if not parts:
-        raise ValueError(f"{field_name} path cannot be '.': {relpath!r}")
-    return parsed.as_posix()
-
-
-def ensure_within_workdir(workdir, relpath, field_name):
-    workdir_resolved = workdir.resolve()
-    parts = PurePosixPath(relpath).parts
-    current = workdir_resolved
-    for part in parts[:-1]:
-        current = current / part
-        if os.path.islink(current):
-            resolved_parent = current.resolve()
-            try:
-                resolved_parent.relative_to(workdir_resolved)
-            except ValueError as error:
-                raise ValueError(f"{field_name} parent symlink escapes workdir: {relpath!r}") from error
-            current = resolved_parent
-    target = current / parts[-1]
-    try:
-        target.parent.resolve().relative_to(workdir_resolved)
-    except ValueError as error:
-        raise ValueError(f"{field_name} escapes workdir: {relpath!r}") from error
-    return target
-
-
-def compute_sha1(path):
-    digest = hashlib.sha1()
-    with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def verify_baseline(baseline_json, workdir, in_git):
-    try:
-        baseline = json.loads(baseline_json, parse_constant=resolve_roles.reject_constant)
-    except (ValueError, RecursionError) as error:
-        raise ValueError(f"invalid --baseline-json: {error}") from error
-    if not isinstance(baseline, dict):
-        raise ValueError("--baseline-json must be a JSON object")
-    unknown_keys = sorted(set(baseline) - ALLOWED_BASELINE_KEYS)
-    if unknown_keys:
-        raise ValueError(f"unknown --baseline-json keys: {', '.join(unknown_keys)}")
-
-    if "gitCleanHead" in baseline:
-        git_clean_head = baseline["gitCleanHead"]
-        if type(git_clean_head) is not str or not git_clean_head:
-            raise ValueError("baseline.gitCleanHead must be a nonempty string")
-        if not in_git:
-            raise ValueError("baseline.gitCleanHead requires a Git worktree")
-        head_res = _git_command(workdir, "rev-parse", "HEAD", text=True)
-        if head_res.returncode != 0 or head_res.stdout.strip() != git_clean_head:
-            actual = head_res.stdout.strip() if head_res.returncode == 0 else head_res.stderr.strip()
-            raise ValueError(f"baseline.gitCleanHead mismatch: expected {git_clean_head}, got {actual!r}")
-        status_res = _git_command(workdir, "status", "--porcelain", text=True)
-        if status_res.returncode != 0 or status_res.stdout != "":
-            raise ValueError("baseline.gitCleanHead failed: Git worktree is not clean")
-
-    if "fileSha1" in baseline:
-        file_sha1 = baseline["fileSha1"]
-        if not isinstance(file_sha1, dict):
-            raise ValueError("baseline.fileSha1 must be an object")
-        for raw_path, expected_sha1 in file_sha1.items():
-            relpath = validate_safe_relpath(raw_path, "baseline.fileSha1")
-            if type(expected_sha1) is not str or not expected_sha1:
-                raise ValueError(f"baseline.fileSha1[{relpath!r}] must be a nonempty string")
-            try:
-                target = ensure_within_workdir(workdir, relpath, "baseline.fileSha1")
-                if os.path.islink(target) or not target.is_file():
-                    raise ValueError(f"baseline.fileSha1 missing regular file: {relpath}")
-                actual_sha1 = compute_sha1(target)
-            except OSError as error:
-                raise ValueError(f"baseline.fileSha1 cannot read {relpath}: {error}") from error
-            if actual_sha1 != expected_sha1.lower():
-                raise ValueError(
-                    f"baseline.fileSha1 mismatch for {relpath}: expected {expected_sha1}, got {actual_sha1}"
-                )
-
-    if "plannedNew" in baseline:
-        planned_new = baseline["plannedNew"]
-        if not isinstance(planned_new, list):
-            raise ValueError("baseline.plannedNew must be a list")
-        for raw_path in planned_new:
-            relpath = validate_safe_relpath(raw_path, "baseline.plannedNew")
-            try:
-                target = ensure_within_workdir(workdir, relpath, "baseline.plannedNew")
-                exists = os.path.lexists(target)
-            except OSError as error:
-                raise ValueError(f"baseline.plannedNew cannot check {relpath}: {error}") from error
-            if exists:
-                raise ValueError(f"baseline.plannedNew already exists: {relpath}")
 
 def truncate_output(text, max_bytes):
     if max_bytes <= 0:
@@ -517,13 +407,6 @@ def run_cli_command(argv):
         return 127
 
     in_git = detect_git_worktree(workdir)
-
-    if args.baseline_json is not None:
-        try:
-            verify_baseline(args.baseline_json, workdir, in_git)
-        except ValueError as error:
-            print(f"Error: {error}", file=sys.stderr)
-            return 2
 
     if args.add_dir and not cli_cfg["extraDirArgs"]:
         print(f"Error: role {role['id']!r} does not configure extraDirArgs for --add-dir", file=sys.stderr)

@@ -2,7 +2,7 @@
 
 **定位**　面向 PR / diff，先讲清改了什么、如何工作（`how`）与为何如此设计（`why`），再独立审查潜在 bug、回归、影响面与可落地的改进点。
 
-**硬门禁**　本剧本只读，免写前基线，跳过 `worker`，`reviewer` 与 `scout` 均不得写文件（含临时脚本和夹具）。复现或验证确需写入时，本轮列为缺失证据，获授权后再由 Coordinator 采基线派 `worker`。必派独立 `reviewer`：常规按 Review Gate 用 `slots.review`，显式指定外部 CLI 时用 `resolve-roles.sh role <id>` 或自定义 `review <id>`，显式触发 [`council`](../../council/SKILL.md) 时用 `slots.council`；路由与 CLI 预检按 [`subagent-first`](../SKILL.md) 第二、四节执行，缺少异构覆盖时标 `未审完:`（或按 `block` 阻断），禁止静默放行或回退。讲解与发现须附 `path:line` 或可核验的 PR / commit 证据，跳过纯风格 nit。
+**硬门禁**　本剧本只读，跳过 `worker`，`reviewer` 与 `scout` 均不得写文件（含临时脚本和夹具）。复现或验证确需写入时，本轮列为缺失证据，获授权后再由 Coordinator 派 `worker`。必派独立 `reviewer`：常规按 Review Gate 用 `slots.review`，显式指定外部 CLI 时用 `resolve-roles.sh role <id>` 或自定义 `review <id>`，显式触发 [`council`](../../council/SKILL.md) 时用 `slots.council`；路由与 CLI 预检按 [`subagent-first`](../SKILL.md) 第二、四节执行，缺少异构覆盖时标 `未审完:`（或按 `block` 阻断），禁止静默放行或回退。讲解与发现须附 `path:line` 或可核验的 PR / commit 证据，跳过纯风格 nit。
 
 1. **锁定审查范围。** 按用户指定的输入只读取证，按模块或关注点整理改动，必要时补查调用方与测试；按 [`subagent-first`](../SKILL.md) 主规程按需决定是否派 `scout`。
    - 分支或 commit 对比：读取 `GIT_OPTIONAL_LOCKS=0 git diff --no-ext-diff --no-textconv <base>...<head>` 的完整输出。

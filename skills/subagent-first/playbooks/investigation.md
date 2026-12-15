@@ -2,7 +2,7 @@
 
 **定位**　Coordinator 只读调研剧本。
 
-**硬门禁**　纯调研只读，禁止写入，免写前基线，未派发 CLI 角色时免外部 CLI 预检，跳过 `worker`。按 Review Gate 判定是否派发 `reviewer`，用户明确要求独立审查时须派发。
+**硬门禁**　纯调研只读，禁止写入，未派发 CLI 角色时免外部 CLI 预检，跳过 `worker`。按 Review Gate 判定是否派发 `reviewer`，用户明确要求独立审查时须派发。
 
 1. **按需取证。** 少量定点查证可由 Coordinator 直接自查；需要宽范围摸底、多线并行排查、读大量日志或追长调用链时，按独立问题派 `scout`（无依赖的同轮并行）。结构或流程用 [`how`](../../how/SKILL.md)，历史或动机用 [`why`](../../why/SKILL.md)，系统讲解用 [`teach`](../../teach/SKILL.md)。长会话或中断后接续时，先用 [`ketchup`](../../ketchup/SKILL.md) 恢复上下文。
 2. **收口。** 围绕用户问题直接给出结论、`path:line` 等可复核证据，并列明 `未确认:` 事项。

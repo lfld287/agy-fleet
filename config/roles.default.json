@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "roles": {
     "scout": {
-      "description": "Strictly read-only local and remote reconnaissance, diagnosis, research, and baseline collection.",
+      "description": "Strictly read-only local and remote reconnaissance, diagnosis, and research.",
       "prompt": "scout.md",
       "readonly": true,
       "workspace": "inherit",

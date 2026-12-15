@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -279,9 +278,9 @@ class CliRunnerTest(unittest.TestCase):
         self.write_user_config({"roles": {"worker": {"cli": dict(cli, fallback=None)}}})
         for profile, message in [("fallback", "does not configure cli.fallback"), ("all", "invalid choice")]:
             with self.subTest(profile=profile):
-                # Keep stdin open: rejection must happen before consuming the prompt or checking the baseline.
+                # Keep stdin open: rejection must happen before consuming the prompt.
                 with subprocess.Popen(
-                    [str(RUNNER), *map(str, options), "--profile", profile, "--baseline-json", "not-json"],
+                    [str(RUNNER), *map(str, options), "--profile", profile],
                     cwd=self.workdir, env=self.env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 ) as proc:
@@ -477,67 +476,6 @@ class CliRunnerTest(unittest.TestCase):
         self.assertEqual(recorded2["argv"], ["--cwd", str(self.workdir), "-p", "analyze repo"])
         self.assertEqual(recorded2["stdin"], "")
 
-    def test_baseline_mismatch_exits_2_without_running_stub(self):
-        marker_file = self.base / "stub_ran"
-        self.make_executable(
-            self.bin / "codex",
-            f"#!/bin/bash\ntouch {shlex.quote(str(marker_file))}\nprintf 'ran\\n'\n",
-        )
-        self.init_git_repo()
-        self.write(self.workdir / ".gitignore", ".agents/\n")
-        self.commit_file(".gitignore", ".agents/\n")
-        head = self.commit_file("a.txt", "hello\n")
-        a_sha1 = hashlib.sha1(b"hello\n").hexdigest()
-
-        # Wrong gitCleanHead
-        r1 = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"gitCleanHead": "0" * 40}),
-        )
-        self.assertEqual(r1.returncode, 2)
-        self.assertFalse(marker_file.exists())
-
-        # Dirty git worktree fails gitCleanHead
-        self.write(self.workdir / "untracked.txt", "dirty\n")
-        r2 = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"gitCleanHead": head}),
-        )
-        self.assertEqual(r2.returncode, 2)
-        self.assertFalse(marker_file.exists())
-        (self.workdir / "untracked.txt").unlink()
-
-        # Wrong fileSha1
-        r3 = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"fileSha1": {"a.txt": "0" * 40}}),
-        )
-        self.assertEqual(r3.returncode, 2)
-        self.assertFalse(marker_file.exists())
-
-        # plannedNew exists (including dangling symlink)
-        dangling = self.workdir / "dangling"
-        dangling.symlink_to(self.base / "nonexistent")
-        r4 = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"plannedNew": ["dangling"]}),
-        )
-        self.assertEqual(r4.returncode, 2)
-        self.assertFalse(marker_file.exists())
-        dangling.unlink()
-
-        # Matching 3-key baseline runs stub
-        r5 = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({
-                "gitCleanHead": head,
-                "fileSha1": {"a.txt": a_sha1},
-                "plannedNew": ["new.txt"],
-            }),
-        )
-        self.assertEqual(r5.returncode, 0, r5.stderr)
-        self.assertTrue(marker_file.exists())
-
     def test_readonly_empty_output_exit_5_and_no_snapshot_fields(self):
         self.init_git_repo()
         self.write(self.workdir / ".gitignore", ".agents/\n")
@@ -600,7 +538,6 @@ class CliRunnerTest(unittest.TestCase):
                  mock.patch.object(sys, "stdin", stdin_buf), \
                  mock.patch.object(sys, "stdout", stdout_buf), \
                  mock.patch.object(sys, "stderr", stderr_buf), \
-                 mock.patch.object(run_cli, "compute_sha1", side_effect=AssertionError("compute_sha1 must not be called")), \
                  mock.patch.object(os, "walk", side_effect=AssertionError("os.walk must not be called")):
                 exit_code = run_cli.run_cli_command(["--role", "reviewer-codex", "--cwd", str(self.workdir)])
             self.assertEqual(exit_code, 0, stderr_buf.getvalue())
@@ -689,112 +626,13 @@ class CliRunnerTest(unittest.TestCase):
             self.assertEqual(no_py.returncode, 127)
             self.assertIn("python3", no_py.stderr)
 
-    def test_baseline_strict_keys_rejects_allowed_paths_symlink_escape_and_unreadable(self):
-        marker_file = self.base / "stub_ran_strict"
-        self.make_executable(
-            self.bin / "codex",
-            f"#!/bin/bash\ntouch {shlex.quote(str(marker_file))}\n"
-            "printf 'wrote\\n' > sub/out.txt\nprintf 'done\\n'\n",
-        )
-        (self.workdir / "sub").mkdir()
-        secret = self.write(self.base / "outside.txt", "secret\n")
-        linkdir = self.workdir / "linkdir"
-        linkdir.symlink_to(self.base)
-        secret_sha1 = hashlib.sha1(b"secret\n").hexdigest()
-        local_file = self.write(self.workdir / "unreadable.txt", "secret\n")
-        local_file.chmod(0)
-        self.addCleanup(local_file.chmod, 0o600)
-        direct_link = self.workdir / "direct_link.txt"
-        direct_link.symlink_to(self.write(self.workdir / "real.txt", "real\n"))
-        real_sha1 = hashlib.sha1(b"real\n").hexdigest()
-
-        # Unknown key (including removed allowedPaths) -> exit 2, stub not executed
-        for bad_obj in ({"head": "abc"}, {"allowedPaths": ["."]}):
-            with self.subTest(bad_obj=bad_obj):
-                r_unknown = self.run_runner(
-                    "--role", "worker", "--cwd", self.workdir,
-                    "--baseline-json", json.dumps(bad_obj),
-                )
-                self.assertEqual(r_unknown.returncode, 2)
-                self.assertIn("unknown --baseline-json keys", r_unknown.stderr)
-                self.assertFalse(marker_file.exists())
-
-        # Intermediate symlink escape in fileSha1 -> exit 2, stub not executed
-        r_sym_sha = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"fileSha1": {"linkdir/outside.txt": secret_sha1}}),
-        )
-        self.assertEqual(r_sym_sha.returncode, 2)
-        self.assertIn("symlink", r_sym_sha.stderr)
-        self.assertFalse(marker_file.exists())
-
-        # Intermediate symlink escape in plannedNew -> exit 2, stub not executed
-        r_sym_new = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"plannedNew": ["linkdir/new_outside.txt"]}),
-        )
-        self.assertEqual(r_sym_new.returncode, 2)
-        self.assertIn("symlink", r_sym_new.stderr)
-        self.assertFalse(marker_file.exists())
-
-        # Direct symlink target in fileSha1 -> exit 2, stub not executed
-        r_direct_sym = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"fileSha1": {"direct_link.txt": real_sha1}}),
-        )
-        self.assertEqual(r_direct_sym.returncode, 2)
-        self.assertFalse(marker_file.exists())
-
-        # Dot '.' rejected in fileSha1 and plannedNew -> exit 2
-        for bad_baseline in ({"fileSha1": {".": real_sha1}}, {"plannedNew": ["."]}):
-            r_dot = self.run_runner(
-                "--role", "worker", "--cwd", self.workdir,
-                "--baseline-json", json.dumps(bad_baseline),
-            )
-            self.assertEqual(r_dot.returncode, 2)
-            self.assertFalse(marker_file.exists())
-
-        # Unreadable fileSha1 (chmod 000) -> exit 2 (not 1), stub not executed
-        r_unreadable = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"fileSha1": {"unreadable.txt": secret_sha1}}),
-        )
-        self.assertEqual(r_unreadable.returncode, 2)
-        self.assertIn("cannot read", r_unreadable.stderr)
-        self.assertFalse(marker_file.exists())
-
-        # Valid non-Git baseline (fileSha1 + plannedNew) runs stub -> exit 0
-        r_valid = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({
-                "fileSha1": {"real.txt": real_sha1},
-                "plannedNew": ["sub/out.txt"],
-            }),
-        )
-        self.assertEqual(r_valid.returncode, 0, r_valid.stderr)
-        self.assertTrue(marker_file.exists())
-        _, payload = self.parse_runner_output(r_valid.stdout)
-        for removed_key in ("readonlyViolation", "changedFiles", "outOfScopeFiles"):
-            self.assertNotIn(removed_key, payload)
-
-    def test_non_git_baseline_git_clean_head_rejected_and_normal_write(self):
+    def test_non_git_normal_write(self):
         self.write(self.workdir / "data.txt", "v1\n")
-        data_sha1 = hashlib.sha1(b"v1\n").hexdigest()
         self.make_executable(
             self.bin / "codex",
             "#!/bin/bash\nprintf 'ok\\n' > created.txt\nprintf 'done\\n'\n",
         )
-        bad_git_head = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"gitCleanHead": "0" * 40}),
-        )
-        self.assertEqual(bad_git_head.returncode, 2)
-        self.assertIn("requires a Git worktree", bad_git_head.stderr)
-
-        rw = self.run_runner(
-            "--role", "worker", "--cwd", self.workdir,
-            "--baseline-json", json.dumps({"fileSha1": {"data.txt": data_sha1}, "plannedNew": ["created.txt"]}),
-        )
+        rw = self.run_runner("--role", "worker", "--cwd", self.workdir)
         self.assertEqual(rw.returncode, 0, rw.stderr)
         _, rw_payload = self.parse_runner_output(rw.stdout)
         self.assertEqual(rw_payload["exitCode"], 0)
@@ -850,22 +688,6 @@ class CliRunnerTest(unittest.TestCase):
         _, payload = self.parse_runner_output(res.stdout)
         self.assertEqual(payload["binary"], str(stub))
         self.assertTrue(os.path.isabs(payload["binary"]))
-
-    def test_baseline_rejects_explicit_null_keys(self):
-        marker_file = self.base / "stub_ran_null"
-        self.make_executable(
-            self.bin / "codex",
-            f"#!/bin/bash\ntouch {shlex.quote(str(marker_file))}\nprintf 'ran\\n'\n",
-        )
-        for key in ("gitCleanHead", "fileSha1", "plannedNew"):
-            with self.subTest(key=key):
-                res = self.run_runner(
-                    "--role", "worker", "--cwd", self.workdir,
-                    "--baseline-json", json.dumps({key: None}),
-                )
-                self.assertEqual(res.returncode, 2, (res.stdout, res.stderr))
-                self.assertIn(key, res.stderr)
-                self.assertFalse(marker_file.exists())
 
     def test_preflight_sigterm_kills_process_group_and_returns_143(self):
         pid_file = self.base / "pre_grandchild.pid"
