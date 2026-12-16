@@ -161,7 +161,7 @@
       }
     },
     "monitor": {
-      "description": "Optional Swarm stall monitor powered by built-in swarm_monitor skill.",
+      "description": "Default Swarm stall monitor powered by built-in swarm_monitor skill.",
       "prompt": null,
       "skill": "swarm_monitor",
       "readonly": true,

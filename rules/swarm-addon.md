@@ -38,7 +38,7 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 | `recon` | `scout` 本地与远端严格只读取证与诊断（禁任何本地/远端写文件、`/tmp` 脚本、编译或状态变更） |
 | `plan` | `plan` 设计与规划（支持单个只读 `roles.*` 或多成员 `reviews.*`） |
 | `implement` | `worker` 覆盖所有改变本地或远端状态的任务（代码修改、非只读诊断/压测、远端/`/tmp` 脚本等） |
-| `monitor` | `monitor`，轻量/短任务默认不启用，仅多路并发写或长耗时多阶段接力时按需启用（防空闲轮询累积）；启用须显式传解析出的 `native.model`（不继承主模型），槽位为 `null` 则不启用 |
+| `monitor` | `monitor`，创建 Swarm 首轮默认启用（有 `swarm_monitor` 技能时同轮与首批成员一并 `add`，显式传解析出的 `native.model`，不继承主模型），槽位为 `null` 则不启用 |
 | `review` | 常规 Review Gate 和 PR 的独立 `reviewer`（支持单个只读 `roles.*` 或 `reviews.*`） |
 | `interrogate` | 对抗审查的 `reviewer`（支持单个只读 `roles.*` 或 `reviews.*`） |
 | `council` | 显式 [`council`](../skills/council/SKILL.md) 的异构 `reviewer`（支持单个只读 `roles.*` 或 `reviews.*`） |
@@ -52,7 +52,7 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 
 ## 三、拆步派发、并行协作与自包含 Brief
 
-- 开局 `swarm{action:"title"}` 命名；若有 `swarm_pane` 则与 `narrator` 互斥；`swarm{action:"add"}` 若返回 `open_board`，首轮回复末行原样贴最新 `open_board`。
+- 开局 `swarm{action:"title"}` 命名；若有 `swarm_pane` 则与 `narrator` 互斥；有 `swarm_monitor` 技能且 `slots.monitor` 非 `null` 时首轮默认一并 `add` `monitor`（显式传 `slots.monitor` 的 `native.model`）；`swarm{action:"add"}` 若返回 `open_board`，首轮回复末行原样贴最新 `open_board`。
 - **按上下文负担拆分与单目标原则**：由 `plan` 或 Coordinator 评估**阅读范围、背景依赖、实现复杂度、验证与返工成本**，按语义边界拆分为**内聚且可独立验收的单目标**，**单成员上下文控在 `<150K–200K`**，不把多常规切片塞给同一 `worker` 堆到 300K–400K。不按行数机械切分；负担过重就重拆，不砍范围或测试；严禁整包单派或跨函数/符号硬切。本就内聚轻量或原子不可分的变更无需强拆。
 - **独立生命周期与并发调度**：`waiting` 不清历史——**常规切片保持独立新 `worker`**。除同目标返工或补证外，仅当串行微切片同时满足「原上下文轻量（如 `≤60K`）+ 目标文件强重叠 + 极短尾收尾/补修/复验（预期 `≤6–8` 轮）+ 无长时间空等（缓存仍热）」时可温热复用；换目标、需独立视角、上下文趋重/混淆或压缩丢信息时新建成员。无依赖且无同文件重叠的同波次切片可并行 `add`（隔离写用 `share`/`branch`，合入后复验总 diff）；有依赖或同文件切片严格串行，同文件禁并发写。首轮 `add` 后等 `@coordinator` 唤醒，后续用 `swarm_wait{since}`，禁轮询。`#seq` 引用前文，需唤醒才 `@name`。
 - 不强制维护 `update_steps`/待办清单。
@@ -71,7 +71,7 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 - CLI 返工复用原成员须唤醒并沿用原 `ROLE_ID`。已切 `fallback` 的继续 `CLI_PROFILE: fallback`（不切回失败 profile）；否则用 `CLI_PROFILE: rework`。未配 `cli.rework` 时 runner 沿用基础 `cli`（`effectiveProfile: default`）。有 `cli.rework` 且 `(ROLE_ID, rework)` 未过预检时先 `--profile rework` 预检，失败按第二节处理。生效 `outerModel` 变化时 Coordinator 用 `swarm{action:"model", name, model}` 原地切换。
 - 验收后 Coordinator 独占 `git add -- <明确路径>` 和 `git commit`（未授权不得 `push`）。
 - 集成验收后主动 `kill` 无后续任务的完工业务成员（先确认 `waiting`，需提交等 `git commit` 成功）。只读交付消费后可 `kill`。异常/取消/驳回的隔离工作区先披露并确认去留再 `kill`。
-- 有 `monitor` 时最终汇报前向面板发无 `@` 的 `[done] <summary>`。
+- 最终汇报前向面板发无 `@` 的 `[done] <summary>`（有 `monitor` 时使其静默）。
 
 ## 五、环境阻塞与运行期故障恢复
 
@@ -105,7 +105,7 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 
 **按需参考，简单任务不必读。** 仅在复杂、跨边界、高风险或需特定领域门禁指导时按需读取，初始不全量预读八篇。简单明确或未匹配剧本直接按前六节拆解派发。
 
-剧本只补做法，不覆前六节授权与 Review Gate。Coordinator 按第二节将角色引用解析为槽位；轻量/短任务默认不启 `monitor`，仅多路并发写或长耗时多阶段接力按需启用（传 `slots.monitor` 的 `native.model`，防空闲轮询）。验收后由 Coordinator 独占 `git add -- <明确路径>` 与 `git commit`。
+剧本只补做法，不覆前六节授权与 Review Gate。Coordinator 按第二节将角色引用解析为槽位；创建 Swarm 时默认启用 `monitor`（显式传 `slots.monitor` 的 `native.model`）。验收后由 Coordinator 独占 `git add -- <明确路径>` 与 `git commit`。
 
 | 剧本 | 触发场景 | 路径 |
 |---|---|---|
