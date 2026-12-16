@@ -29,7 +29,7 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 
 1. `<PLUGIN_ROOT>/config/roles.default.json`
 2. `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`
-3. `<repo>/.agents/agy-fleet/roles.json`（安全边界：默认禁止项目层定义或覆写非 `null` 的 `roles.*.cli` 含 `rework`/`fallback`，防不可信仓库注入命令；确需时须显式传 `--allow-project-cli` 或设 `AGY_FLEET_ALLOW_PROJECT_CLI=1`）
+3. `<repo>/.agents/agy-fleet/roles.json`（安全边界：默认禁止项目层定义或覆写非 `null` 的 `roles.*.cli` 含 `fallback`，防不可信仓库注入命令；确需时须显式传 `--allow-project-cli` 或设 `AGY_FLEET_ALLOW_PROJECT_CLI=1`）
 
 无 `[AGY_FLEET_SWARM_BOOTSTRAP]` 或需刷新时运行 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> summary --format text`（完整 JSON 用 `dump`）。退出码 `1` 表校验失败，停派并报原始错误。派发前以同 `--cwd` 用 `slot <name>` 解析槽位、`role <id>` 查角色、`review <id>` 查审查组，`cli-roles [--format json|lines]` 列启用中的 CLI 角色。`slot` 的 `kind` 指明读 `role` 或 `review`（用 `review.memberRoles` 取成员）。退出码 `3` 表缺失或已禁用，按不可用处理并报告受影响派发。
 
@@ -45,9 +45,9 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 
 用户可在 `roles.json` 增删改角色（移除须同步调引用）。自定义角色直接 `role <id>` 解析派发；用户显式指定外部 CLI 审查（如 `codex`、`pi`、`omp`、`claude`）时直接按 `resolve-roles.sh role <id>` 或自定义 `review <id>` 解析，不走固定槽位。
 
-- 按解析结果 `mode`（`"native"` | `"cli"`）、`readonly`、`workspace` 派发，并发写优先用 `concurrentWorkspace`（只用 `share`/`branch` 隔离）。Native 显式传 `native.model`。CLI 按 `CLI_PROFILE`（`default` | `rework` | `fallback`）显式传生效 profile 的 `outerModel` 作外层模型（未覆写沿用 `cli.outerModel`，内置角色用 `gemini-4-hydrogen-low`），切 profile 同步调外层模型。外层调 `<PLUGIN_ROOT>/scripts/run-cli.sh --profile <profile>` 驱动内层 CLI，均不得自行重试或切 profile。型号不可用先用 `swarm{action:"models"}` 核对并报告，低配额按第五节切换。成员名小写 `[a-z0-9_-]`，最长 24 字符。
+- 按解析结果 `mode`（`"native"` | `"cli"`）、`readonly`、`workspace` 派发，并发写优先用 `concurrentWorkspace`（只用 `share`/`branch` 隔离）。Native 显式传 `native.model`。CLI 按 `CLI_PROFILE`（`default` | `fallback`）显式传生效 profile 的 `outerModel` 作外层模型（未覆写沿用 `cli.outerModel`，内置角色用 `gemini-4-hydrogen-low`），切 profile 同步调外层模型。外层调 `<PLUGIN_ROOT>/scripts/run-cli.sh --profile <profile>` 驱动内层 CLI，均不得自行重试或切 profile。型号不可用先用 `swarm{action:"models"}` 核对并报告，低配额按第五节切换。成员名小写 `[a-z0-9_-]`，最长 24 字符。
 - Brief 开头附非空 `promptPath` 绝对路径并要求先读，写明 `执行模式: CLI` 或 `执行模式: Native`。`recon`（`scout`）仅限本地与远端严格只读侦察、取证与纯只读复现；凡改本地或远端状态的任务（含非只读诊断/压测、`/tmp` 或远端写一次性脚本/preload、临时构建等，即使不改本地仓）均按 `implement`（`worker`）派发，并在 brief 明确远端或 `/tmp` 授权范围；若要求本地仓零改动，验收须用 `git status`/`git diff` 核对。CLI 模式另填 `ROLE_ID`、`PLUGIN_ROOT` 及可选 `CLI_PROFILE: <profile>`（省则 `default`），写任务按需附 `--add-dir` / `--timeout`，隔离写先 `pwd` 取 `--cwd`。
-- `requiresCliPreflight` 为真时，派发前对实际 CLI 角色（`cliRoles`）或审查组只读预检：`<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' (--role <ROLE_ID> | --review <REVIEW_ID> | --all) [--profile <profile>]`。`--profile` 支持 `default`（缺省）、`rework`、`fallback`、`all`；按 `slot.kind` 传 `--role <role.id>` 或 `--review <review.id>`（禁传槽位名）。退出码：`0` 通过、`1` 预检/配置失败、`2` 参数错或显式角色未配 fallback、`3` 缺失/禁用、`127` 找不到可执行文件（生效 profile 的 `binary` 及 `fallbackBinaries`）。显式 `--role <ROLE_ID> --profile fallback` 若未配 `cli.fallback` 退出 `2`。批量 `--review` 或 `--all` 配 `--profile fallback` 时仅预检已配 `cli.fallback` 的角色，跳过未配者；无符合条件角色则输出跳过提示并退出 `0`。同会话按 `(ROLE_ID, profile)` 缓存通过结果，切未检组合、报错或环境变化时重检；跳过的角色不入 `(ROLE_ID, fallback)` 缓存。
+- `requiresCliPreflight` 为真时，派发前对实际 CLI 角色（`cliRoles`）或审查组只读预检：`<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' (--role <ROLE_ID> | --review <REVIEW_ID> | --all) [--profile <profile>]`。`--profile` 支持 `default`（缺省）、`fallback`、`all`；按 `slot.kind` 传 `--role <role.id>` 或 `--review <review.id>`（禁传槽位名）。退出码：`0` 通过、`1` 预检/配置失败、`2` 参数错或显式角色未配 fallback、`3` 缺失/禁用、`127` 找不到可执行文件（生效 profile 的 `binary` 及 `fallbackBinaries`）。显式 `--role <ROLE_ID> --profile fallback` 若未配 `cli.fallback` 退出 `2`。批量 `--review` 或 `--all` 配 `--profile fallback` 时仅预检已配 `cli.fallback` 的角色，跳过未配者；无符合条件角色则输出跳过提示并退出 `0`。同会话按 `(ROLE_ID, profile)` 缓存通过结果，切未检组合、报错或环境变化时重检；跳过的角色不入 `(ROLE_ID, fallback)` 缓存。
 - 预检失败先报缺项与退出码，再按序处理：① 已配 `cli.fallback`、当前未用 `fallback` 且用户未锁主工具/主模型时，先预检 `--role <ROLE_ID> --profile fallback`，通过则在 brief 指定 `CLI_PROFILE: fallback` 并按生效 `outerModel` 切外层模型。② 无可用 CLI fallback 时，仅当 `cli.fallbackToNativeOnPreflightFail` 为真、有 `native` 配置且未锁 CLI 模式才改走 Native。审查回退须满足第四、五节提供商约束；无可用回退则停派并报告，显式 CLI 审查或 `council` 缺成员时停派该轮。显式 Native 免外部 CLI 预检。
 
 ## 三、拆步派发、并行协作与自包含 Brief
@@ -67,8 +67,8 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 - 越界先问理由，按 diff 逐块回退，禁整文件回退；归属不清则保留请用户决定；回退后复核并重跑验证。
 - 非审查收口返工（如同因卡死/未推进）确认停写后，单任务最多重试 1 次，仍失败则停止上报。非 `council`/`polish` 审查已有实证推进、仅剩局部阻塞项时，单任务另给最多 1 次审查收口返工（不占前述重试额度）；收口后仍有阻塞、未推进或复验失败即停止上报。显式 `council`/`polish` 多轮闭环按各自技能（[`council`](../skills/council/SKILL.md)、[`polish`](../skills/polish/SKILL.md)）轮次上限执行，其间未推进或复验失败仍受非审查返工 1 次上限约束。两类额度均为单任务累计上限，互不挪用，错变、新阻塞或切模均不重置。
 - 同目标返工默认复用原成员；若上下文已趋近或超 `150K–200K`、冗杂/混淆或压缩丢信息，按第三节新建成员接续。
-- Native 返工复用原成员保留角色、成员名与工作区，必要时 `swarm{action:"model", name, model}` 原地切至 `native.reworkModel`（省则 `native.model`）。
-- CLI 返工复用原成员须唤醒并沿用原 `ROLE_ID`。已切 `fallback` 的继续 `CLI_PROFILE: fallback`（不切回失败 profile）；否则用 `CLI_PROFILE: rework`。未配 `cli.rework` 时 runner 沿用基础 `cli`（`effectiveProfile: default`）。有 `cli.rework` 且 `(ROLE_ID, rework)` 未过预检时先 `--profile rework` 预检，失败按第二节处理。生效 `outerModel` 变化时 Coordinator 用 `swarm{action:"model", name, model}` 原地切换。
+- Native 返工复用原成员时保留角色、成员名与工作区。
+- CLI 返工复用原成员须唤醒并沿用原 `ROLE_ID`。已切 `fallback` 的继续 `CLI_PROFILE: fallback`（不切回失败 profile）；否则沿用 `CLI_PROFILE: default`。
 - 验收后 Coordinator 独占 `git add -- <明确路径>` 和 `git commit`（未授权不得 `push`）。
 - 集成验收后主动 `kill` 无后续任务的完工业务成员（先确认 `waiting`，需提交等 `git commit` 成功）。只读交付消费后可 `kill`。异常/取消/驳回的隔离工作区先披露并确认去留再 `kill`。
 - 最终汇报前向面板发无 `@` 的 `[done] <summary>`（有 `monitor` 时使其静默）。
@@ -79,7 +79,7 @@ description: 仅当用户显式调用 /swarm 或当前会话已存在活跃 Swar
 - 低配额时优先用 `swarm{action:"model", name, model}` 原地切至 `native.lowQuotaFallback` 或生效 CLI profile 的 `outerLowQuotaFallback`（未覆写沿用 `cli.outerLowQuotaFallback`，显式 `null` 则清除）并告知用户。外层切换不改 `ROLE_ID`、内层 profile、CLI 或提供商。Native 审查切模前按 `native.lowQuotaFallbackProvider` 核对覆盖；仅当 `allowSameProviderFallback` 为真才可用已有成员覆盖的提供商兜底，且须满足数量门槛，无法确认或满足时按缺家处理。
 - 缺家执行 `onMissingProvider`，成员失败、证据不全或未覆指定范围执行 `onIncomplete`。`block` 停下交用户决定，`mark-incomplete` 保留已获授权结果并标 `未审完:` 且说明缺项和原因。均不得按完整通过放行或静默换成员。显式 `council` 另按其[收敛规则](../skills/council/SKILL.md)执行。
 - CLI 内层故障先确认进程退出和停写，核对 `AGY_FLEET_CLI_RESULT_JSON`（`profile`、`effectiveProfile`、`provider`、`exitCode`、`timedOut`、`emptyOutput`）并由 Coordinator 只读 `git status` / `git diff` 核对残留，如实报退出码与报错。只读审查失败、超时、空输出或违只读必须标 `未审完:`，禁外层代审/代写。有新增残留改动时立即保留现场并报告，禁任何回退。环境阻塞按本节首条处理。
-- 仅当 `git status` / `git diff`（或非 Git 核对）确认无新增改动，且确认为配额、限流、登录失效或服务暂不可用等瞬时故障而非环境阻塞时，按序回退：① 已配 `cli.fallback`、未在用 `fallback` 且未锁主工具/主模型时，按第二节预检 `--profile fallback`，通过后切换 brief 与 runner 的 profile 及外层 `outerModel`。② 无可用 CLI fallback 时，仅当 `cli.fallbackToNativeOnTransientFailure` 为真、有 `native` 配置且未锁 CLI 模式才用 `native.model`（返工优先 `native.reworkModel`）回退。审查回退须满足提供商覆盖和回退约束，否则按缺家或未审完处理。
+- 仅当 `git status` / `git diff`（或非 Git 核对）确认无新增改动，且确认为配额、限流、登录失效或服务暂不可用等瞬时故障而非环境阻塞时，按序回退：① 已配 `cli.fallback`、未在用 `fallback` 且未锁主工具/主模型时，按第二节预检 `--profile fallback`，通过后切换 brief 与 runner 的 profile 及外层 `outerModel`。② 无可用 CLI fallback 时，仅当 `cli.fallbackToNativeOnTransientFailure` 为真、有 `native` 配置且未锁 CLI 模式才用 `native.model` 回退。审查回退须满足提供商覆盖和回退约束，否则按缺家或未审完处理。
 
 ## 六、外部接口与汇报规范
 

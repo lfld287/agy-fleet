@@ -63,7 +63,7 @@ overrides may still change `mode` (switching between default/user-defined
 `"cli": null`. To explicitly allow project-level `roles.*.cli`, pass
 `--allow-project-cli` to `resolve-roles.sh` / `preflight-cli.sh` / `run-cli.sh`
 or set `AGY_FLEET_ALLOW_PROJECT_CLI=1`. This opt-in also applies to project-level
-`rework` and `fallback` overrides.
+`fallback` overrides.
 
 **Built-in slots:**
 - Role slots (`ROLE_SLOTS`): `recon`, `plan` (bidirectional, see below), `implement`, `monitor`
@@ -74,12 +74,13 @@ When a user explicitly requests review by a specific CLI tool (such as `codex`,
 `pi`, `omp`, or `claude`), resolve it directly via `resolve-roles.sh role <id>`
 or a custom `review <id>` entry rather than a dedicated built-in slot.
 
-The default `roles.default.json` configures `worker` in Native mode
-(`gemini-4-hydrogen-medium`) with an opt-in Codex CLI preset (`mode: "cli"`,
+The default `roles.default.json` configures `scout` in Native mode
+(`gemini-4-hydrogen-medium`) and `worker` in Native mode
+(`gemini-4-neon-medium`) with an opt-in Codex CLI preset (`mode: "cli"`,
 Codex inline args, `outerModel: "gemini-4-hydrogen-low"`, with Native
 fallback), and enables `reviewer-codex` (Codex inline read-only args,
 `outerModel: "gemini-4-hydrogen-low"`, used in `council`) as a built-in CLI
-role. Both `cli` blocks ship with `"rework": null` and `"fallback": null`.
+role. Both `cli` blocks ship with `"fallback": null`.
 
 ### Resolver commands
 
@@ -139,16 +140,14 @@ A role with `"mode": "cli"` defines its behavior under `roles.<id>.cli`:
 | `outerLowQuotaFallback` | Fallback outer driver model on quota exhaustion |
 | `fallbackToNativeOnPreflightFail` | Whether Coordinator may fall back to `native` if preflight fails and no CLI fallback is usable |
 | `fallbackToNativeOnTransientFailure` | Whether Coordinator may fall back to `native` on zero-diff transient failure if no CLI fallback is usable |
-| `rework` | Optional object for `CLI_PROFILE: rework`. Inherits same-binary settings or isolates cross-binary settings. No nested `rework`/`fallback` or `fallbackToNativeOn*` keys. |
-| `fallback` | Optional object for `CLI_PROFILE: fallback`. Inherits same-binary settings or isolates cross-binary settings. No nested `rework`/`fallback` or `fallbackToNativeOn*` keys. |
+| `fallback` | Optional object for `CLI_PROFILE: fallback`. Inherits same-binary settings or isolates cross-binary settings. No nested `fallback` or `fallbackToNativeOn*` keys. |
 
 ### Profile inheritance
 
-`CLI_PROFILE: default` uses the base `cli`. A missing or `null` `cli.rework`
-also uses the base CLI when rework is requested. A missing or `null`
+`CLI_PROFILE: default` uses the base `cli`. A missing or `null`
 `cli.fallback` means there is no CLI-level fallback.
 
-`rework` and `fallback` accept only `provider`, `binary`, `fallbackBinaries`,
+`fallback` accepts only `provider`, `binary`, `fallbackBinaries`,
 `args`, `nonGitArgs`, `extraDirArgs`, `promptInput`, `stdinArg`,
 `promptPrefixArgs`, `env`, `timeoutSeconds`, `preflight`, `outerModel`, and
 `outerLowQuotaFallback`.
@@ -173,7 +172,7 @@ belong on the base `cli` only.
   `promptInput` changes to `arg`, an omitted `stdinArg` is cleared. When it
   changes to `stdin`, omitted `promptPrefixArgs` are cleared.
 
-### Coordinator fallback and rework
+### Coordinator fallback
 
 The Coordinator owns every retry and profile change. The runner and outer
 worker/reviewer do not retry or switch profiles on their own.
@@ -203,16 +202,9 @@ The primary CLI tool/model lock blocks `cli.fallback`; the CLI execution mode
 lock blocks Native fallback. Review fallback must also preserve the configured
 provider coverage:
 when `requireDistinctProviders: true`, `resolve_review` checks distinct
-providers for `cli.rework.provider` and `cli.fallback.provider` as well as the
-base providers. Use the effective `provider` in the result summary to verify
-actual coverage and honor the review's fallback constraints.
-
-For rework, the Coordinator sets `CLI_PROFILE: rework`, switches the outer
-model in place if the effective `outerModel` differs, and preflights `rework`
-if configured and `(ROLE_ID, rework)` has not already passed in the session.
-With no configured rework profile, the effective profile is
-`default`. If the task already switched to `fallback`, keep using it for
-rework.
+providers for `cli.fallback.provider` as well as the base providers. Use the
+effective `provider` in the result summary to verify actual coverage and honor
+the review's fallback constraints.
 
 ## Preflight and runner scripts
 
@@ -222,14 +214,13 @@ Run session-level read-only preflight checks when resolved roles or reviews have
 `requiresCliPreflight: true` (inspect active CLI roles via `cliRoles`):
 
 ```sh
-scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex --profile rework
+scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex --profile default
 scripts/preflight-cli.sh --cwd /path/to/repo --review council
 scripts/preflight-cli.sh --cwd /path/to/repo --all --profile all
 ```
 
-`--profile {default,rework,fallback,all}` selects checks for the targeted CLI
-roles. `default` (the default) checks the base CLI; `rework` checks the rework
-profile or reuses the base if `cli.rework` is absent or `null`. With `fallback`,
+`--profile {default,fallback,all}` selects checks for the targeted CLI
+roles. `default` (the default) checks the base CLI. With `fallback`,
 explicit `--role <ROLE_ID>` targeting exits `2` with an error if a targeted CLI
 role has no `cli.fallback` configured. Batch `--review <REVIEW_ID>` and `--all`
 preflight only the targeted CLI roles that configure `cli.fallback`, skipping
@@ -252,13 +243,12 @@ stdin:
 scripts/run-cli.sh \
   --role '<ROLE_ID>' \
   --cwd '<WORKDIR>' \
-  [--profile {default,rework,fallback}] \
+  [--profile {default,fallback}] \
   [--add-dir '<DIR>' ...] \
   [--timeout <SEC>]
 ```
 
-`--profile {default,rework,fallback}` defaults to `default`. `rework` uses
-base settings if `cli.rework` is absent or `null`; requesting `fallback`
+`--profile {default,fallback}` defaults to `default`. Requesting `fallback`
 without configured `cli.fallback` exits `2`. `run-cli.sh` never automatically
 retries or falls back.
 
@@ -270,12 +260,12 @@ Coordinator verifies actual workspace changes with `git status` / `git diff`):
 
 ```text
 --- AGY_FLEET_CLI_RESULT_JSON ---
-{"role":"worker","binary":"codex","profile":"rework","effectiveProfile":"default","provider":"openai","exitCode":0,"timedOut":false,"durationMs":1234,"emptyOutput":false,"workdir":"..."}
+{"role":"worker","binary":"codex","profile":"default","effectiveProfile":"default","provider":"openai","exitCode":0,"timedOut":false,"durationMs":1234,"emptyOutput":false,"workdir":"..."}
 ```
 
-`profile` records what was requested; `effectiveProfile` records what ran
-(`default` in this example, because `cli.rework` is `null`). `provider` is
-from the effective profile. These are read-only verification fields.
+`profile` records what was requested; `effectiveProfile` records what ran.
+`provider` is from the effective profile. These are read-only verification
+fields.
 
 Exit codes:
 - `0`: Success
@@ -301,9 +291,8 @@ project-level `roles.*.cli` definitions require `--allow-project-cli` or
 
 ### Codex (`codex exec`)
 
-Rework raises Codex's reasoning effort; the CLI fallback uses Pi with an
-Anthropic model. Codex-specific arguments, paths, and preflight do not carry
-over to Pi.
+The CLI fallback uses Pi with an Anthropic model. Codex-specific arguments,
+paths, and preflight do not carry over to Pi.
 
 ```json
 {
@@ -318,8 +307,7 @@ over to Pi.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-hydrogen-medium",
-        "reworkModel": "gemini-4-neon-high",
+        "model": "gemini-4-neon-medium",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {
@@ -349,18 +337,6 @@ over to Pi.
           "env": {},
           "timeoutSeconds": 10
         },
-        "rework": {
-          "args": [
-            "exec",
-            "--ephemeral",
-            "--color", "never",
-            "-s", "workspace-write",
-            "-c", "approval_policy=\"never\"",
-            "-c", "model=\"gpt-6.2-sol\"",
-            "-c", "model_reasoning_effort=\"xhigh\"",
-            "-C", "{workdir}"
-          ]
-        },
         "fallback": {
           "provider": "anthropic",
           "binary": "pi",
@@ -384,9 +360,9 @@ over to Pi.
 
 ### Pi (`pi -p`)
 
-The worker uses a different model for rework and a same-binary fallback to
-OpenAI. Both profiles replace the whole `args` list and inherit Pi's prompt
-handling and preflight.
+The worker uses a same-binary fallback to OpenAI. The fallback profile
+replaces the whole `args` list and inherits Pi's prompt handling and
+preflight.
 
 ```json
 {
@@ -401,8 +377,7 @@ handling and preflight.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-hydrogen-medium",
-        "reworkModel": "gemini-4-neon-high",
+        "model": "gemini-4-neon-medium",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {
@@ -426,9 +401,6 @@ handling and preflight.
         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
         "fallbackToNativeOnPreflightFail": true,
         "fallbackToNativeOnTransientFailure": true,
-        "rework": {
-          "args": ["-p", "--no-session", "--model", "anthropic/claude-opus-4-5"]
-        },
         "fallback": {
           "provider": "openai",
           "args": ["-p", "--no-session", "--model", "openai/gpt-5.2"]
@@ -488,8 +460,7 @@ handling and preflight.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-hydrogen-medium",
-        "reworkModel": "gemini-4-neon-high",
+        "model": "gemini-4-neon-medium",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {
@@ -534,8 +505,7 @@ handling and preflight.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-hydrogen-medium",
-        "reworkModel": "gemini-4-neon-high",
+        "model": "gemini-4-neon-medium",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {

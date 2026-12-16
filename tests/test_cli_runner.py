@@ -236,7 +236,7 @@ class CliRunnerTest(unittest.TestCase):
         self.assertEqual(council.returncode, 0, council.stderr)
         self.assertIn("reviewer-codex", council.stdout)
 
-    def test_run_profiles_default_rework_and_fallback(self):
+    def test_run_profiles_default_and_fallback(self):
         stub = (
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
@@ -248,16 +248,12 @@ class CliRunnerTest(unittest.TestCase):
         cli = {
             "binary": str(primary), "provider": "base-provider", "args": ["base"],
             "env": {"BASE_TOKEN": "present", "TOKEN": "base"},
-            "rework": {"args": ["again"], "env": {"TOKEN": "again"}},
             "fallback": {"args": ["backup"], "env": {"TOKEN": "backup"}},
         }
         options = ("--role", "worker", "--cwd", self.workdir)
         stdin_args = ["--skip-git-repo-check", "-"]
         for requested, override, effective, path, provider, argv, stdin, env in [
             ("default", cli, "default", primary, "base-provider", ["base", *stdin_args], "task", ["present", "base"]),
-            ("rework", cli, "rework", primary, "base-provider", ["again", *stdin_args], "task", ["present", "again"]),
-            ("rework", dict(cli, rework=None), "default", primary, "base-provider",
-             ["base", *stdin_args], "task", ["present", "base"]),
             ("fallback", cli, "fallback", primary, "base-provider",
              ["backup", *stdin_args], "task", ["present", "backup"]),
             ("fallback", dict(cli, fallback={
@@ -276,7 +272,11 @@ class CliRunnerTest(unittest.TestCase):
                                  (requested, effective, provider))
 
         self.write_user_config({"roles": {"worker": {"cli": dict(cli, fallback=None)}}})
-        for profile, message in [("fallback", "does not configure cli.fallback"), ("all", "invalid choice")]:
+        for profile, message in [
+            ("fallback", "does not configure cli.fallback"),
+            ("rework", "invalid choice"),
+            ("all", "invalid choice"),
+        ]:
             with self.subTest(profile=profile):
                 # Keep stdin open: rejection must happen before consuming the prompt.
                 with subprocess.Popen(
@@ -322,7 +322,7 @@ class CliRunnerTest(unittest.TestCase):
                 self.assertFalse(fallback_calls.exists())
         self.assertTrue((self.workdir / "partial.txt").is_file())
 
-    def test_preflight_profiles_default_rework_fallback_and_all(self):
+    def test_preflight_profiles_default_fallback_and_all(self):
         calls = self.base / "preflight-calls"
         stub = (
             "#!/bin/bash\n"
@@ -338,21 +338,21 @@ class CliRunnerTest(unittest.TestCase):
         self.write_user_config({"roles": {"reviewer-codex": {"cli": {
             "binary": "primary", "env": {"TOKEN": "base"},
             "preflight": {"command": ["{binary}", "default"], "outputContains": "primary:default:base"},
-            "rework": {"env": {"TOKEN": "again"}, "preflight": {"command": ["{binary}", "rework"]}},
             "fallback": fallback,
         }}}})
         role = ("--role", "reviewer-codex")
         missing = self.run_preflight(*role, "--profile", "fallback")
         self.assertEqual(missing.returncode, 127, missing.stderr)
         self.assertIn("backup", missing.stderr)
-        for profile, expected in [("default", "primary:default:base"), ("rework", "primary:rework:again")]:
-            with self.subTest(profile=profile):
-                result = self.run_preflight(*role, "--profile", profile)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls.read_text().splitlines()[-1], expected)
+        default_result = self.run_preflight(*role, "--profile", "default")
+        self.assertEqual(default_result.returncode, 0, default_result.stderr)
+        self.assertEqual(calls.read_text().splitlines()[-1], "primary:default:base")
         unconfigured = self.run_preflight("--role", "worker", "--profile", "fallback")
         self.assertEqual(unconfigured.returncode, 2, unconfigured.stderr)
         self.assertIn("does not configure cli.fallback", unconfigured.stderr)
+        rejected_rework = self.run_preflight("--role", "worker", "--profile", "rework")
+        self.assertEqual(rejected_rework.returncode, 2, rejected_rework.stderr)
+        self.assertIn("invalid choice", rejected_rework.stderr)
         native = self.run_preflight("--role", "scout", "--profile", "fallback")
         self.assertEqual(native.returncode, 1, native.stderr)
         self.assertIn("'native' mode", native.stderr)
@@ -368,17 +368,8 @@ class CliRunnerTest(unittest.TestCase):
         result = self.run_preflight(*role, "--profile", "all")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls.read_text().splitlines(), [
-            "primary:default:base", "primary:rework:again", "backup:fallback:fallback-pf",
+            "primary:default:base", "backup:fallback:fallback-pf",
         ])
-
-        self.write_user_config({"roles": {"worker": {"cli": {
-            "binary": "primary", "env": {"TOKEN": "worker-base"}, "rework": None,
-            "preflight": {"command": ["{binary}", "default"], "outputContains": "primary:default:worker-base"},
-        }}}})
-        calls.unlink()
-        result = self.run_preflight("--role", "worker", "--profile", "rework")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls.read_text().splitlines(), ["primary:default:worker-base"])
 
         self.user_dir.joinpath("roles.json").unlink()
         calls.unlink()
@@ -661,9 +652,7 @@ class CliRunnerTest(unittest.TestCase):
         self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf 'Logged in\\n'\n")
         for profile, overrides in [
             ("default", {"args": ["--project"]}),
-            ("rework", {"rework": {"args": ["--project"]}}),
             ("fallback", {"fallback": {"args": ["--project"]}}),
-            ("rework", {"rework": None}),
             ("default", {"fallback": None}),
         ]:
             self.write_project_config({"roles": {"worker": {"cli": overrides}}})

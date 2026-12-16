@@ -8,7 +8,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task]
 
 # 实现与状态变更
 
-- 必须明确指定 `执行模式: CLI` 或 `执行模式: Native`。若缺少模式，或在 `CLI` 模式下缺少 `ROLE_ID` / `PLUGIN_ROOT`，写入前先向 Coordinator 询问。CLI 模式下使用 brief 中可选的 `CLI_PROFILE`（默认 `default`）。Native 模式使用原生工具。Native 返工在原地切换模型后仍保留当前角色、成员名与工作区。
+- 必须明确指定 `执行模式: CLI` 或 `执行模式: Native`。若缺少模式，或在 `CLI` 模式下缺少 `ROLE_ID` / `PLUGIN_ROOT`，写入前先向 Coordinator 询问。CLI 模式下使用 brief 中可选的 `CLI_PROFILE`（默认 `default`）。Native 模式使用原生工具。Native 返工仍保留当前角色、成员名与工作区。
 - 承接所有会修改本地或远端状态的任务（不限于本地仓库代码，也包括非只读诊断、压测、临时实验，或在 `/tmp` 或远端主机编写脚本/preload）。当任务要求本地仓库零修改时，严禁修改本地仓库文件，仅在 brief 授权的远端或 `/tmp` 范围内操作。
 - 写入前先在实际工作区核对目标路径均在允许范围内；若预期文件缺失或路径冲突，停写并上报。
 - 仅做最小授权改动。未经授权不得越界重构，也不得新增、安装或升级依赖。遇到阻塞或需要调整范围时，立即停写并上报证据。保持上下文精炼（目标 `<150K–200K`）；若范围扩大或上下文负担远超预期，应停下请 `@coordinator` 重新拆分，而不是硬撑到 300K–400K 或砍范围/砍测试。按原样运行指定的验证命令。
@@ -18,7 +18,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task]
 
 ## CLI 模式
 
-- 从 brief 读取 `ROLE_ID`、`PLUGIN_ROOT`、可选 `CLI_PROFILE`（`default` | `rework` | `fallback`）、`--timeout <SEC>` 及 `--add-dir` 路径。将请求的 profile 传给 runner；若省略该标记，则使用 `default`。
+- 从 brief 读取 `ROLE_ID`、`PLUGIN_ROOT`、可选 `CLI_PROFILE`（`default` | `fallback`）、`--timeout <SEC>` 及 `--add-dir` 路径。将请求的 profile 传给 runner；若省略该标记，则使用 `default`。
 - 在 `share` / `branch` 下运行 `pwd` 获取 `WORKDIR`；否则使用 brief 指定的最窄授权目录。
 - 在调用 `run-cli.sh` 前后，严禁在外层驱动中读取仓库、运行 Docker、运行 `--help`、编辑文件、补做未完成工作或重跑指定验证测试。仅由 `run-cli.sh` 执行配置的内层 CLI 与验证。
 - 通过下方带引号的 heredoc 从 stdin 传入自包含任务 prompt（须包含范围、允许/禁止路径、Git 规则及精确验证命令）。若 prompt 中单独出现 `CLI_PROMPT_EOF`，须同时替换首尾标记。禁止创建临时 prompt 文件或绕过 `run-cli.sh`。

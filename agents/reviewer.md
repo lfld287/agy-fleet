@@ -14,7 +14,7 @@ tools: [read_file, run_command, manage_task]
 
 ## CLI 模式
 
-- 从 brief 读取 `ROLE_ID`、`PLUGIN_ROOT`、`WORKDIR`（`share` / `branch` 下为 `pwd`，否则为 brief 指定的目标目录）、可选 `CLI_PROFILE`（`default` | `rework` | `fallback`，默认为 `default`）以及可选 `--timeout <SEC>`。将指定的 profile 传给 runner。外层驱动仅做只读输入检查，并忠实转达审查发现与证据，不得用自身审查替代内层结果。
+- 从 brief 读取 `ROLE_ID`、`PLUGIN_ROOT`、`WORKDIR`（`share` / `branch` 下为 `pwd`，否则为 brief 指定的目标目录）、可选 `CLI_PROFILE`（`default` | `fallback`，默认为 `default`）以及可选 `--timeout <SEC>`。将指定的 profile 传给 runner。外层驱动仅做只读输入检查，并忠实转达审查发现与证据，不得用自身审查替代内层结果。
 - 通过下方 stdin 管道传入精确范围、文件或 diff 基线、只读与 Git 规则及输出要求。要求内层 CLI 核实失败路径与运行时证据、权衡修复收益与新增复杂度及维护成本，并略去过度防御性建议。使用 shell 引号包裹 prompt 以保留字面内容。使用 stdin 管道以避免 Bash 3.2 及其他 shell 在处理 heredoc 时创建临时文件。禁止创建临时文件或绕过 `run-cli.sh`。
 
 ```sh

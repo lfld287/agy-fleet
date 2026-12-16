@@ -138,13 +138,11 @@ class ResolveRolesTest(unittest.TestCase):
                 "binary": "codex",
                 "readonly": True,
                 "hasPreflight": True,
-                "hasRework": False,
                 "hasFallback": False,
             },
         ])
         for role_id in ("worker", "reviewer-codex"):
             cli = dump["roles"][role_id]["cli"]
-            self.assertIsNone(cli["rework"])
             self.assertIsNone(cli["fallback"])
         worker = self.success("role", "worker")
         self.assertEqual(worker, dump["roles"]["worker"])
@@ -152,20 +150,19 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(worker["mode"], "native")
         self.assertEqual(worker["effectiveProvider"], "google")
         self.assertFalse(worker["requiresCliPreflight"])
-        self.assertEqual(worker["native"]["model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(worker["native"]["model"], "gemini-4-neon-medium")
         self.assertEqual(worker["cli"]["outerModel"], "gemini-4-hydrogen-low")
         self.assertEqual(worker["cli"]["timeoutSeconds"], 600)
         self.assertEqual(worker["cli"]["preflight"]["timeoutSeconds"], 30)
         self.assertEqual(worker["cli"]["preflight"]["env"], {})
         self.assertEqual(worker["cli"]["env"], {})
         self.assertEqual(worker["cli"]["promptPrefixArgs"], [])
-        self.assertEqual(worker["native"]["reworkModel"], "gemini-4-neon-high")
         self.assertEqual(worker["promptPath"], str(ROOT / "agents" / "worker.md"))
         self.assertEqual(worker["promptSource"], "default")
         self.assertEqual(self.success("slot", "implement"), {
             "slot": "implement", "kind": "role", "target": "worker", "role": worker,
         })
-        self.assertEqual(dump["roles"]["scout"]["native"]["model"], "gemini-4-neon-medium")
+        self.assertEqual(dump["roles"]["scout"]["native"]["model"], "gemini-4-hydrogen-medium")
         monitor = dump["roles"]["monitor"]
         self.assertEqual(monitor["skill"], "swarm_monitor")
         self.assertEqual(monitor["native"]["model"], "gemini-4-hydrogen-low")
@@ -274,10 +271,19 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(self.success(*options, "cli-roles"), [])
         self.assertEqual([e["id"] for e in self.success(*options, "cli-roles", "worker")], ["worker"])
 
-    def test_null_rework_model_uses_native_model(self):
-        self.config(self.project_config, self.role("worker", native={"reworkModel": None}))
-        worker = self.success("--project-config-dir", self.project_dir, "role", "worker")
-        self.assertEqual(worker["native"]["reworkModel"], worker["native"]["model"])
+    def test_removed_rework_fields_fail_validation(self):
+        self.invalid_user(
+            self.role("worker", native={"reworkModel": "gemini-4-neon-high"}),
+            "$.roles.worker.native.reworkModel",
+        )
+        self.invalid_user(
+            self.role("worker", cli={"rework": None}),
+            "$.roles.worker.cli.rework",
+        )
+        self.invalid_user(
+            self.role("worker", cli={"rework": {"args": ["--rework"]}}),
+            "$.roles.worker.cli.rework",
+        )
 
     def test_config_merge_and_asset_priority(self):
         user_prompt = self.write(self.user_dir / "agents" / "worker.md", "user")
@@ -328,7 +334,7 @@ class ResolveRolesTest(unittest.TestCase):
         worker = dump["roles"]["worker"]
         self.assertNotIn("description", worker)
         self.assertNotIn("concurrentWorkspace", worker)
-        self.assertEqual(worker["native"], {"provider": "test", "model": "fresh", "reworkModel": "fresh"})
+        self.assertEqual(worker["native"], {"provider": "test", "model": "fresh"})
         self.assertIsNone(worker["cli"])
         self.assertIsNone(worker["promptPath"])
         self.assertNotIn("description", dump["reviews"]["default"])
@@ -422,7 +428,7 @@ class ResolveRolesTest(unittest.TestCase):
         worker = self.success("--cwd", nested, "role", "worker", env=env)
         self.assertEqual(worker["promptPath"], str(prompt))
         self.assertEqual(worker["promptSource"], "project")
-        self.assertEqual(worker["native"]["model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(worker["native"]["model"], "gemini-4-neon-medium")
         prompt.unlink()
         prompt.parent.rmdir()
         self.write(nearest / "templates" / "codex" / "worker-codex.config.toml", "")
@@ -453,7 +459,7 @@ class ResolveRolesTest(unittest.TestCase):
         custom = self.success(*options, "slot", "recon")["role"]
         self.assertEqual(custom["prompt"], "custom.md")
         self.assertEqual(custom["promptPath"], str(default_prompt))
-        self.assertEqual(custom["native"]["reworkModel"], "custom")
+        self.assertEqual(custom["native"]["model"], "custom")
         self.assertEqual(self.success(*options, "review", "custom")["memberRoles"], [custom])
         for name in ["scout", "plan"]:
             self.assertEqual(self.success(*options, "role", name)["promptPath"], str(direct))
@@ -553,21 +559,30 @@ class ResolveRolesTest(unittest.TestCase):
             with self.subTest(config=config):
                 self.invalid_user(config, path)
 
-    def test_cli_rework_and_fallback_same_binary_inheritance(self):
+    def test_cli_fallback_same_binary_inheritance(self):
         self.config(self.user_config, {"roles": {
             "worker": {"mode": "cli", "cli": {
                 "env": {"KEEP": "base", "CHANGE": "base"},
                 "preflight": {"env": {"CHECK": "base"}, "timeoutSeconds": 19},
-                "rework": {
-                    "args": ["--rework"], "env": {"CHANGE": "rework"},
-                    "timeoutSeconds": 35, "outerModel": "rework-model",
-                },
                 "fallback": {
-                    "binary": "codex", "args": None, "promptInput": "arg",
-                    "promptPrefixArgs": ["-p"], "preflight": {"command": ["{binary}", "--version"]},
+                    "args": ["--fallback"], "env": {"CHANGE": "fallback"},
+                    "timeoutSeconds": 35, "outerModel": "fallback-model",
                 },
             }},
-            "arg-role": custom_cli_role(promptPrefixArgs=["-p"], rework={"promptInput": "stdin", "stdinArg": "-"}),
+            "arg-role": custom_cli_role(promptPrefixArgs=["-p"], fallback={"promptInput": "stdin", "stdinArg": "-"}),
+            "clear-role": custom_cli_role(
+                args=["--base"],
+                promptInput="stdin",
+                stdinArg="-",
+                preflight={"command": ["{binary}", "status"], "outputContains": "ok", "env": {"A": "1"}, "timeoutSeconds": 10},
+                fallback={
+                    "binary": "codex",
+                    "args": None,
+                    "promptInput": "arg",
+                    "promptPrefixArgs": ["-p"],
+                    "preflight": {"command": ["{binary}", "--version"]},
+                },
+            ),
         }})
         dump = self.success("--user-config-dir", self.user_dir, "dump")
         cli = dump["roles"]["worker"]["cli"]
@@ -575,22 +590,21 @@ class ResolveRolesTest(unittest.TestCase):
             "binary", "provider", "fallbackBinaries", "stdinArg", "nonGitArgs",
             "extraDirArgs", "preflight",
         ):
-            self.assertEqual(cli["rework"][field], cli[field], field)
-        self.assertEqual(cli["rework"]["args"], ["--rework"])
-        self.assertEqual(cli["rework"]["env"], {"KEEP": "base", "CHANGE": "rework"})
-        self.assertEqual(cli["rework"]["timeoutSeconds"], 35)
-        self.assertEqual(cli["rework"]["outerModel"], "rework-model")
-        fallback = cli["fallback"]
-        self.assertEqual(fallback["args"], [])
-        self.assertIsNone(fallback["stdinArg"])
-        self.assertEqual(fallback["promptPrefixArgs"], ["-p"])
-        self.assertEqual(fallback["preflight"], {
+            self.assertEqual(cli["fallback"][field], cli[field], field)
+        self.assertEqual(cli["fallback"]["args"], ["--fallback"])
+        self.assertEqual(cli["fallback"]["env"], {"KEEP": "base", "CHANGE": "fallback"})
+        self.assertEqual(cli["fallback"]["timeoutSeconds"], 35)
+        self.assertEqual(cli["fallback"]["outerModel"], "fallback-model")
+        arg_fallback = dump["roles"]["arg-role"]["cli"]["fallback"]
+        self.assertEqual(arg_fallback["promptPrefixArgs"], [])
+        self.assertEqual(arg_fallback["stdinArg"], "-")
+        clear_fallback = dump["roles"]["clear-role"]["cli"]["fallback"]
+        self.assertEqual(clear_fallback["args"], [])
+        self.assertIsNone(clear_fallback["stdinArg"])
+        self.assertEqual(clear_fallback["promptPrefixArgs"], ["-p"])
+        self.assertEqual(clear_fallback["preflight"], {
             "command": ["{binary}", "--version"], "env": {}, "timeoutSeconds": 30,
         })
-        arg_rework = dump["roles"]["arg-role"]["cli"]["rework"]
-        self.assertEqual(arg_rework["promptPrefixArgs"], [])
-        self.assertEqual(arg_rework["stdinArg"], "-")
-        self.assertTrue(dump["cliRoles"][0]["hasRework"])
         self.assertTrue(dump["cliRoles"][0]["hasFallback"])
 
     def test_cli_fallback_cross_binary_isolation(self):
@@ -630,21 +644,21 @@ class ResolveRolesTest(unittest.TestCase):
                 }.items():
                     self.assertEqual(fallback[field], value, field)
 
-    def test_cli_rework_cross_layer_preflight_replacement(self):
-        self.config(self.user_config, self.role("worker", cli={"rework": {"preflight": {
+    def test_cli_fallback_cross_layer_preflight_replacement(self):
+        self.config(self.user_config, self.role("worker", cli={"fallback": {"preflight": {
             "command": ["login", "status"], "outputContains": "logged in", "timeoutSeconds": 20,
             "env": {"OLD": "1"},
         }}}))
-        self.config(self.project_config, self.role("worker", cli={"rework": {"preflight": {
+        self.config(self.project_config, self.role("worker", cli={"fallback": {"preflight": {
             "command": ["tool", "--version"],
         }}}))
         role = self.success("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir,
                             "--allow-project-cli", "role", "worker")
-        self.assertEqual(role["cli"]["rework"]["preflight"], {
+        self.assertEqual(role["cli"]["fallback"]["preflight"], {
             "command": ["tool", "--version"], "env": {}, "timeoutSeconds": 30,
         })
 
-    def test_cli_rework_cross_layer_prompt_input_switch(self):
+    def test_cli_fallback_cross_layer_prompt_input_switch(self):
         options = ("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir,
                    "--allow-project-cli")
         for old_input, new_input, field, value, cleared in [
@@ -652,129 +666,126 @@ class ResolveRolesTest(unittest.TestCase):
             ("arg", "stdin", "promptPrefixArgs", ["-p"], []),
         ]:
             with self.subTest(old_input=old_input, new_input=new_input):
-                self.config(self.user_config, self.role("worker", cli={"rework": {
+                self.config(self.user_config, self.role("worker", cli={"fallback": {
                     "promptInput": old_input, field: value,
                 }}))
-                self.config(self.project_config, self.role("worker", cli={"rework": {"promptInput": new_input}}))
-                rework = self.success(*options, "role", "worker")["cli"]["rework"]
-                self.assertEqual(rework["promptInput"], new_input)
-                self.assertEqual(rework[field], cleared)
+                self.config(self.project_config, self.role("worker", cli={"fallback": {"promptInput": new_input}}))
+                fallback = self.success(*options, "role", "worker")["cli"]["fallback"]
+                self.assertEqual(fallback["promptInput"], new_input)
+                self.assertEqual(fallback[field], cleared)
 
-                self.config(self.project_config, self.role("worker", cli={"rework": {
+                self.config(self.project_config, self.role("worker", cli={"fallback": {
                     "promptInput": new_input, field: value,
                 }}))
                 self.failure(self.invoke(*options, "validate"), 1, f"project: {self.project_config}:",
-                             f"$.roles.worker.cli.rework.{field}")
+                             f"$.roles.worker.cli.fallback.{field}")
 
     def test_cli_variant_null_clearing_and_cross_layer_merge(self):
         default = json.loads((ROOT / "config" / "roles.default.json").read_text())
         default["roles"]["worker"]["cli"].update(
             env={"BASE": "yes"}, timeoutSeconds=90,
-            rework={"args": ["--default-rework"], "env": {"LOW": "yes"}, "timeoutSeconds": 10},
-            fallback={},
+            fallback={"args": ["--default-fallback"], "env": {"LOW": "yes"}, "timeoutSeconds": 10},
         )
+        default["roles"]["reviewer-codex"]["cli"]["fallback"] = {}
         default_config = self.config(self.base / "default.json", default)
         options = ("--default-config", default_config, "--user-config-dir", self.user_dir,
                    "--project-config-dir", self.project_dir, "--allow-project-cli")
         self.config(self.user_config, self.role("worker", cli={
-            "rework": {"env": {"USER": "yes"}, "timeoutSeconds": None},
+            "fallback": {"env": {"USER": "yes"}, "timeoutSeconds": None},
         }))
-        cli = self.success(*options, "role", "worker")["cli"]
-        self.assertEqual(cli["rework"]["args"], ["--default-rework"])
-        self.assertEqual(cli["rework"]["env"], {"BASE": "yes", "LOW": "yes", "USER": "yes"})
-        self.assertEqual(cli["rework"]["timeoutSeconds"], 90)
-        self.assertEqual(cli["fallback"], {
-            key: value for key, value in cli.items()
-            if key not in ("rework", "fallback") and not key.startswith("fallbackToNative")
+        dump = self.success(*options, "dump")
+        cli = dump["roles"]["worker"]["cli"]
+        self.assertEqual(cli["fallback"]["args"], ["--default-fallback"])
+        self.assertEqual(cli["fallback"]["env"], {"BASE": "yes", "LOW": "yes", "USER": "yes"})
+        self.assertEqual(cli["fallback"]["timeoutSeconds"], 90)
+        codex_cli = dump["roles"]["reviewer-codex"]["cli"]
+        self.assertEqual(codex_cli["fallback"], {
+            key: value for key, value in codex_cli.items()
+            if key != "fallback" and not key.startswith("fallbackToNative")
         })
         self.config(self.project_config, self.role("worker", cli={
-            "rework": {"env": None, "nonGitArgs": None, "preflight": None, "outerLowQuotaFallback": None},
-            "fallback": None,
+            "fallback": {"env": None, "nonGitArgs": None, "preflight": None, "outerLowQuotaFallback": None},
         }))
         cli = self.success(*options, "role", "worker")["cli"]
         for field, value in {"env": {}, "nonGitArgs": [], "preflight": None, "outerLowQuotaFallback": None}.items():
-            self.assertEqual(cli["rework"][field], value, field)
-        self.assertIsNone(cli["fallback"])
-        self.config(self.project_config, self.role("worker", cli={"rework": None}))
-        self.assertIsNone(self.success(*options, "role", "worker")["cli"]["rework"])
+            self.assertEqual(cli["fallback"][field], value, field)
+        self.config(self.project_config, self.role("worker", cli={"fallback": None}))
+        self.assertIsNone(self.success(*options, "role", "worker")["cli"]["fallback"])
 
     def test_cli_variant_validation_and_origin_attribution(self):
-        for variant in ("rework", "fallback"):
-            path = f"$.roles.worker.cli.{variant}"
-            for override, suffix in [
-                ([], ""),
-                ({"rework": {}}, ".rework"), ({"fallback": None}, ".fallback"),
-                ({"fallbackToNativeOnPreflightFail": False}, ".fallbackToNativeOnPreflightFail"),
-                ({"fallbackToNativeOnTransientFailure": True}, ".fallbackToNativeOnTransientFailure"),
-                ({"unknown": True}, ".unknown"), ({"provider": None}, ".provider"),
-                ({"binary": 5}, ".binary"), ({"binary": None}, ".binary"), ({"args": [False]}, ".args[0]"),
-                ({"promptInput": "file"}, ".promptInput"),
-                ({"promptInput": "arg", "stdinArg": "-"}, ".stdinArg"),
-                ({"promptPrefixArgs": ["-p"]}, ".promptPrefixArgs"),
-                ({"env": {"BAD": None}}, ".env.BAD"), ({"env": {"": "bad"}}, ".env"),
-                ({"env": {"BAD": 4}}, ".env.BAD"), ({"timeoutSeconds": 0}, ".timeoutSeconds"),
-                ({"preflight": {"unknown": 1}}, ".preflight.unknown"),
-                ({"preflight": {"env": {}}}, ".preflight.command"),
-            ]:
-                with self.subTest(variant=variant, override=override):
-                    self.invalid_user(self.role("worker", mode="cli", cli={variant: override}), path + suffix)
+        path = "$.roles.worker.cli.fallback"
+        for override, suffix in [
+            ([], ""),
+            ({"rework": {}}, ".rework"), ({"fallback": None}, ".fallback"),
+            ({"fallbackToNativeOnPreflightFail": False}, ".fallbackToNativeOnPreflightFail"),
+            ({"fallbackToNativeOnTransientFailure": True}, ".fallbackToNativeOnTransientFailure"),
+            ({"unknown": True}, ".unknown"), ({"provider": None}, ".provider"),
+            ({"binary": 5}, ".binary"), ({"binary": None}, ".binary"), ({"args": [False]}, ".args[0]"),
+            ({"promptInput": "file"}, ".promptInput"),
+            ({"promptInput": "arg", "stdinArg": "-"}, ".stdinArg"),
+            ({"promptPrefixArgs": ["-p"]}, ".promptPrefixArgs"),
+            ({"env": {"BAD": None}}, ".env.BAD"), ({"env": {"": "bad"}}, ".env"),
+            ({"env": {"BAD": 4}}, ".env.BAD"), ({"timeoutSeconds": 0}, ".timeoutSeconds"),
+            ({"preflight": {"unknown": 1}}, ".preflight.unknown"),
+            ({"preflight": {"env": {}}}, ".preflight.command"),
+        ]:
+            with self.subTest(override=override):
+                self.invalid_user(self.role("worker", mode="cli", cli={"fallback": override}), path + suffix)
         self.config(self.user_config, self.role("worker", mode="native", cli={
-            "rework": {"provider": None}, "fallback": {"binary": None, "promptInput": None, "outerModel": None},
+            "fallback": {"provider": None, "binary": None, "promptInput": None, "outerModel": None},
         }))
         options = ("--user-config-dir", self.user_dir)
         cli = self.success(*options, "role", "worker")["cli"]
-        self.assertIsNone(cli["rework"]["provider"])
+        self.assertIsNone(cli["fallback"]["provider"])
         self.assertIsNone(cli["fallback"]["binary"])
         self.config(self.project_config, self.role("worker", mode="cli"))
         self.failure(self.invoke(*options, "--project-config-dir", self.project_dir, "validate"), 1,
-                     "project", self.project_config, "$.roles.worker.cli.rework.provider")
+                     "project", self.project_config, "$.roles.worker.cli.fallback.provider")
 
-    def test_review_cli_rework_and_fallback_provider_validation(self):
-        for variant in ("rework", "fallback"):
-            for provider, allow, distinct, minimum, ok in [
-                ("openai", False, True, 2, True), ("other", False, True, 2, True),
-                ("google", False, True, 2, False), ("google", True, True, 2, variant == "fallback"),
-                ("google", False, False, 2, True),
-                ("google", True, True, 3, False), ("other", True, True, 3, True),
-            ]:
-                with self.subTest(variant=variant, provider=provider, allow=allow, distinct=distinct, minimum=minimum):
-                    self.config(self.user_config, {
-                        **self.role("reviewer-codex", cli={variant: {"provider": provider}}),
-                        "reviews": {"council": {
-                            "members": ["reviewer-codex", "reviewer-gemini", "reviewer-claude"],
-                            "minDistinctProviders": minimum, "requireDistinctProviders": distinct,
-                            "allowSameProviderFallback": allow,
-                        }},
-                    })
-                    result = self.invoke("--user-config-dir", self.user_dir, "validate")
-                    if ok:
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                    else:
-                        self.failure(result, 1, self.user_config,
-                                     f"$.roles.reviewer-codex.cli.{variant}.provider", "council")
+    def test_review_cli_fallback_provider_validation(self):
+        for provider, allow, distinct, minimum, ok in [
+            ("openai", False, True, 2, True), ("other", False, True, 2, True),
+            ("google", False, True, 2, False), ("google", True, True, 2, True),
+            ("google", False, False, 2, True),
+            ("google", True, True, 3, False), ("other", True, True, 3, True),
+        ]:
+            with self.subTest(provider=provider, allow=allow, distinct=distinct, minimum=minimum):
+                self.config(self.user_config, {
+                    **self.role("reviewer-codex", cli={"fallback": {"provider": provider}}),
+                    "reviews": {"council": {
+                        "members": ["reviewer-codex", "reviewer-gemini", "reviewer-claude"],
+                        "minDistinctProviders": minimum, "requireDistinctProviders": distinct,
+                        "allowSameProviderFallback": allow,
+                    }},
+                })
+                result = self.invoke("--user-config-dir", self.user_dir, "validate")
+                if ok:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.failure(result, 1, self.user_config,
+                                 "$.roles.reviewer-codex.cli.fallback.provider", "council")
 
     def test_review_cli_simultaneous_variant_switch_provider_validation(self):
         members = ["reviewer-a", "reviewer-b"]
-        for variant in ("fallback", "rework"):
-            for minimum, allow in [(2, False), (2, True), (1, False), (1, True)]:
-                with self.subTest(variant=variant, minimum=minimum, allow=allow):
-                    self.config(self.user_config, {
-                        "roles": {
-                            member: dict(custom_cli_role(provider=provider, **{variant: {"provider": "c"}}),
-                                         readonly=True)
-                            for member, provider in zip(members, ("a", "b"))
-                        },
-                        "reviews": {"custom": {
-                            "members": members, "minDistinctProviders": minimum,
-                            "requireDistinctProviders": True, "allowSameProviderFallback": allow,
-                        }},
-                    })
-                    result = self.invoke("--user-config-dir", self.user_dir, "validate")
-                    if variant == "fallback" and allow and minimum == 1:
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                    else:
-                        self.failure(result, 1, f"user: {self.user_config}:",
-                                     f"$.roles.reviewer-a.cli.{variant}.provider", "custom")
+        for minimum, allow in [(2, False), (2, True), (1, False), (1, True)]:
+            with self.subTest(minimum=minimum, allow=allow):
+                self.config(self.user_config, {
+                    "roles": {
+                        member: dict(custom_cli_role(provider=provider, fallback={"provider": "c"}),
+                                     readonly=True)
+                        for member, provider in zip(members, ("a", "b"))
+                    },
+                    "reviews": {"custom": {
+                        "members": members, "minDistinctProviders": minimum,
+                        "requireDistinctProviders": True, "allowSameProviderFallback": allow,
+                    }},
+                })
+                result = self.invoke("--user-config-dir", self.user_dir, "validate")
+                if allow and minimum == 1:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.failure(result, 1, f"user: {self.user_config}:",
+                                 "$.roles.reviewer-a.cli.fallback.provider", "custom")
 
     def test_review_cli_partial_fallback_collapse_violates_minimum(self):
         self.invalid_user({
@@ -793,21 +804,6 @@ class ResolveRolesTest(unittest.TestCase):
                 "allowSameProviderFallback": True,
             }},
         }, "$.roles.reviewer-a.cli.fallback.provider", "custom")
-
-    def test_review_cli_mixed_fallback_and_rework_provider_conflict(self):
-        self.invalid_user({
-            "roles": {
-                "reviewer-a": dict(custom_cli_role(provider="a", fallback={"provider": "c"}), readonly=True),
-                "reviewer-b": dict(custom_cli_role(provider="b", rework={"provider": "c"}), readonly=True),
-            },
-            "reviews": {"custom": {
-                # Validate rework first so the error points to the rework provider.
-                "members": ["reviewer-b", "reviewer-a"],
-                "minDistinctProviders": 2,
-                "requireDistinctProviders": True,
-                "allowSameProviderFallback": False,
-            }},
-        }, "$.roles.reviewer-b.cli.rework.provider", "custom")
 
     def test_review_description_does_not_change_provider_conflict_origin(self):
         default = json.loads((ROOT / "config" / "roles.default.json").read_text())
@@ -956,20 +952,19 @@ class ResolveRolesTest(unittest.TestCase):
         )
         self.assertEqual(pi_env["cli"]["args"], ["--proj"])
 
-        for variant in ("rework", "fallback"):
-            for override in (None, {"args": ["--proj"]}):
-                with self.subTest(variant=variant, override=override):
-                    self.invalid(self.role("worker", cli={variant: override}), "--allow-project-cli")
-                    options = ("--project-config-dir", self.project_dir)
-                    for cli in (
-                        self.success(*options, "--allow-project-cli", "role", "worker")["cli"],
-                        self.success(*options, "role", "worker",
-                                     env=dict(self.env, AGY_FLEET_ALLOW_PROJECT_CLI="1"))["cli"],
-                    ):
-                        if override is None:
-                            self.assertIsNone(cli[variant])
-                        else:
-                            self.assertEqual(cli[variant]["args"], ["--proj"])
+        for override in (None, {"args": ["--proj"]}):
+            with self.subTest(override=override):
+                self.invalid(self.role("worker", cli={"fallback": override}), "--allow-project-cli")
+                options = ("--project-config-dir", self.project_dir)
+                for cli in (
+                    self.success(*options, "--allow-project-cli", "role", "worker")["cli"],
+                    self.success(*options, "role", "worker",
+                                 env=dict(self.env, AGY_FLEET_ALLOW_PROJECT_CLI="1"))["cli"],
+                ):
+                    if override is None:
+                        self.assertIsNone(cli["fallback"])
+                    else:
+                        self.assertEqual(cli["fallback"]["args"], ["--proj"])
 
     def test_mcp_migration_errors(self):
         self.invalid(
@@ -1211,8 +1206,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertNotIn("skill", worker)
         self.assertEqual(worker["native"], {
             "provider": "google",
-            "model": "gemini-4-hydrogen-medium",
-            "reworkModel": "gemini-4-neon-high",
+            "model": "gemini-4-neon-medium",
             "lowQuotaFallback": "claude-sonnet-5-5-high",
         })
         self.assertEqual(worker["cli"], {
@@ -1222,7 +1216,6 @@ class ResolveRolesTest(unittest.TestCase):
             "outerLowQuotaFallback": "claude-sonnet-5-5-high",
             "fallbackToNativeOnPreflightFail": True,
             "fallbackToNativeOnTransientFailure": True,
-            "hasRework": False,
             "hasFallback": False,
         })
 
@@ -1278,7 +1271,7 @@ class ResolveRolesTest(unittest.TestCase):
             err_res = self.invoke("--project-config-dir", self.project_dir, "summary", "--format", fmt)
             self.failure(err_res, 1, "project", self.project_config, "$.slots.implement", "missing or disabled")
 
-    def test_summary_custom_cli_rework_fallback_and_null_slot(self):
+    def test_summary_custom_cli_fallback_and_null_slot(self):
         self.config(self.user_config, {
             "slots": {"monitor": None},
             "roles": {
@@ -1287,12 +1280,9 @@ class ResolveRolesTest(unittest.TestCase):
                     "cli": {
                         "outerModel": "gemini-4-hydrogen-low",
                         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-                        "rework": {
-                            "outerModel": "gemini-4-neon-high",
-                            "outerLowQuotaFallback": "claude-opus-5-5-high",
-                        },
                         "fallback": {
                             "outerModel": "gemini-4-hydrogen-medium",
+                            "outerLowQuotaFallback": "claude-opus-5-5-high",
                         },
                     },
                 },
@@ -1302,23 +1292,18 @@ class ResolveRolesTest(unittest.TestCase):
         summary = self.success(*options, "summary", "--format", "json")
         self.assertEqual(summary["slots"]["monitor"], {"kind": None, "target": None})
         worker_cli = summary["roles"]["worker"]["cli"]
-        self.assertTrue(worker_cli["hasRework"])
         self.assertTrue(worker_cli["hasFallback"])
-        self.assertEqual(worker_cli["rework"], {
-            "outerModel": "gemini-4-neon-high",
-            "outerLowQuotaFallback": "claude-opus-5-5-high",
-        })
         self.assertEqual(worker_cli["fallback"], {
             "outerModel": "gemini-4-hydrogen-medium",
+            "outerLowQuotaFallback": "claude-opus-5-5-high",
         })
 
         text_res = self.invoke(*options, "summary", "--format", "text")
         self.assertEqual(text_res.returncode, 0, text_res.stderr)
         self.assertIn("monitor=none", text_res.stdout)
-        self.assertIn("rework=true fallback=true", text_res.stdout)
-        self.assertIn("reworkOuter=gemini-4-neon-high", text_res.stdout)
-        self.assertIn("reworkOuterFallback=claude-opus-5-5-high", text_res.stdout)
+        self.assertIn("fallback=true", text_res.stdout)
         self.assertIn("fallbackOuter=gemini-4-hydrogen-medium", text_res.stdout)
+        self.assertIn("fallbackOuterFallback=claude-opus-5-5-high", text_res.stdout)
 
     def test_summary_native_partial_empty_cli_and_single_line_escaping(self):
         self.config(self.user_config, {
@@ -1333,7 +1318,7 @@ class ResolveRolesTest(unittest.TestCase):
                 "plan": {
                     "native": {
                         "model": "gemini-4-neon-high\n## injected-section\r\nfake=1",
-                        "reworkModel": "v\u0085## Injected Section\u0085tail",
+                        "lowQuotaFallback": "v\u0085## Injected Section\u0085tail",
                     },
                 },
             },
@@ -1344,7 +1329,6 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(summary["roles"]["scout"]["cli"], {
             "fallbackToNativeOnPreflightFail": False,
             "fallbackToNativeOnTransientFailure": False,
-            "hasRework": False,
             "hasFallback": False,
         })
 
@@ -1356,7 +1340,7 @@ class ResolveRolesTest(unittest.TestCase):
             text_res.stdout,
         )
         self.assertIn(
-            "reworkModel=v\\u0085## Injected Section\\u0085tail",
+            "fallback=v\\u0085## Injected Section\\u0085tail",
             text_res.stdout,
         )
         self.assertFalse(
@@ -1376,19 +1360,13 @@ class ResolveRolesTest(unittest.TestCase):
                     "cli": {
                         "outerModel": "gemini-4-hydrogen-low",
                         "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-                        "rework": {
-                            "provider": "anthropic",
-                            "binary": "claude",
-                            "args": ["-p"],
-                            "promptInput": "arg",
-                            "outerModel": "gemini-4-neon-high",
-                            "outerLowQuotaFallback": None,
-                        },
                         "fallback": {
                             "provider": "google",
                             "binary": "gemini",
                             "args": ["-p"],
                             "promptInput": "arg",
+                            "outerModel": "gemini-4-neon-high",
+                            "outerLowQuotaFallback": None,
                         },
                     },
                 },
@@ -1397,26 +1375,20 @@ class ResolveRolesTest(unittest.TestCase):
         options = ("--user-config-dir", self.user_dir)
         summary = self.success(*options, "summary", "--format", "json")
         worker_cli = summary["roles"]["worker"]["cli"]
-        self.assertEqual(worker_cli["rework"], {
-            "provider": "anthropic",
-            "binary": "claude",
-            "outerModel": "gemini-4-neon-high",
-            "outerLowQuotaFallback": None,
-        })
         self.assertEqual(worker_cli["fallback"], {
             "provider": "google",
             "binary": "gemini",
+            "outerModel": "gemini-4-neon-high",
+            "outerLowQuotaFallback": None,
         })
 
         text_res = self.invoke(*options, "summary", "--format", "text")
         self.assertEqual(text_res.returncode, 0, text_res.stderr)
-        self.assertIn("nativeProvider=google model=gemini-4-hydrogen-medium", text_res.stdout)
-        self.assertIn("reworkProvider=anthropic", text_res.stdout)
-        self.assertIn("reworkBin=claude", text_res.stdout)
-        self.assertIn("reworkOuter=gemini-4-neon-high", text_res.stdout)
-        self.assertIn("reworkOuterFallback=none", text_res.stdout)
+        self.assertIn("nativeProvider=google model=gemini-4-neon-medium", text_res.stdout)
         self.assertIn("fallbackProvider=google", text_res.stdout)
         self.assertIn("fallbackBin=gemini", text_res.stdout)
+        self.assertIn("fallbackOuter=gemini-4-neon-high", text_res.stdout)
+        self.assertIn("fallbackOuterFallback=none", text_res.stdout)
 
 
 if __name__ == "__main__":

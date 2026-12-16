@@ -26,7 +26,7 @@ SLOT_POLICIES = {
 }
 ROLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
 NATIVE_FALLBACK_FLAGS = ("fallbackToNativeOnPreflightFail", "fallbackToNativeOnTransientFailure")
-CLI_VARIANTS = ("rework", "fallback")
+CLI_VARIANTS = ("fallback",)
 CLI_BINARY_BOUND_FIELDS = (
     "fallbackBinaries", "args", "nonGitArgs", "extraDirArgs",
     "stdinArg", "promptPrefixArgs", "env", "preflight",
@@ -44,7 +44,7 @@ FIELDS = {
         "description", "prompt", "skill", "readonly", "workspace", "concurrentWorkspace",
         "mode", "native", "cli",
     ),
-    ("roles", "*", "native"): ("provider", "model", "reworkModel", "lowQuotaFallback", "lowQuotaFallbackProvider"),
+    ("roles", "*", "native"): ("provider", "model", "lowQuotaFallback", "lowQuotaFallbackProvider"),
     ("roles", "*", "cli"): CLI_VARIANT_FIELDS + NATIVE_FALLBACK_FLAGS + CLI_VARIANTS,
     ("roles", "*", "cli", "preflight"): CLI_PREFLIGHT_FIELDS,
     **{("roles", "*", "cli", variant): CLI_VARIANT_FIELDS for variant in CLI_VARIANTS},
@@ -181,8 +181,6 @@ def select_cli_profile(cli_cfg, profile="default") -> tuple[dict | None, str | N
         variant = cli_cfg.get(profile)
         if variant is not None:
             return variant, profile
-        if profile == "rework":
-            return cli_cfg, "default"
     return None, None
 
 
@@ -425,12 +423,10 @@ class Resolver:
             native_path = (*path, "native")
             native_extra = (mode_field,) if mode == "native" else ()
             self.expect(native, native_path, "provider", str, extra_origins=native_extra)
-            model = self.expect(native, native_path, "model", str, extra_origins=native_extra)
-            for key in ("reworkModel", "lowQuotaFallback", "lowQuotaFallbackProvider"):
+            self.expect(native, native_path, "model", str, extra_origins=native_extra)
+            for key in ("lowQuotaFallback", "lowQuotaFallbackProvider"):
                 self.expect(native, native_path, key, str, optional=True)
             resolved["native"] = dict(native)
-            if resolved["native"].get("reworkModel") is None:
-                resolved["native"]["reworkModel"] = model
         if cli_cfg is not None:
             resolved["cli"] = self.resolve_cli(role_id, cli_cfg, mode, native)
         prompt = role.get("prompt", f"{role_id}.md")
@@ -640,16 +636,14 @@ class Resolver:
                         name for name, options in member_options.items()
                         if name != member and provider in options
                     ]
-                    reuses = bool(colliding_others) and not (variant == "fallback" and allow_fallback is True)
+                    reuses = bool(colliding_others) and allow_fallback is not True
                     forced_other = {
                         providers[name] for name, options in member_options.items()
                         if name != member and provider not in options
                     }
                     if reuses or len(forced_other | {provider}) < minimum:
                         field = ("roles", member, mode_key, variant, "provider")
-                        conflict_fields = [field, ("roles", member, "mode"), *review_fields]
-                        if variant == "fallback":
-                            conflict_fields.extend(fallback_fields)
+                        conflict_fields = [field, ("roles", member, "mode"), *review_fields, *fallback_fields]
                         for name in colliding_others or [name for name in member_roles if name != member]:
                             other_role = member_roles[name]
                             other_mode = other_role["mode"]
@@ -753,7 +747,6 @@ class Resolver:
             "binary": cli_cfg["binary"],
             "readonly": role["readonly"],
             "hasPreflight": cli_cfg.get("preflight") is not None,
-            "hasRework": cli_cfg.get("rework") is not None,
             "hasFallback": cli_cfg.get("fallback") is not None,
         }
 
@@ -819,7 +812,7 @@ class Resolver:
         if native is not None:
             entry["native"] = {
                 key: native[key]
-                for key in ("provider", "model", "reworkModel", "lowQuotaFallback", "lowQuotaFallbackProvider")
+                for key in ("provider", "model", "lowQuotaFallback", "lowQuotaFallbackProvider")
                 if native.get(key) is not None
             }
         cli_cfg = role.get("cli")
@@ -831,7 +824,6 @@ class Resolver:
             for flag in NATIVE_FALLBACK_FLAGS:
                 if flag in cli_cfg:
                     compact_cli[flag] = cli_cfg[flag]
-            compact_cli["hasRework"] = cli_cfg.get("rework") is not None
             compact_cli["hasFallback"] = cli_cfg.get("fallback") is not None
             for variant in CLI_VARIANTS:
                 variant_cfg = cli_cfg.get(variant)
@@ -922,8 +914,6 @@ class Resolver:
                 if role["mode"] == "cli" and native.get("provider"):
                     parts.append(f"nativeProvider={esc(native['provider'])}")
                 parts.append(f"model={esc(native['model'])}")
-                if native.get("reworkModel") and native["reworkModel"] != native["model"]:
-                    parts.append(f"reworkModel={esc(native['reworkModel'])}")
                 if native.get("lowQuotaFallback"):
                     parts.append(f"fallback={esc(native['lowQuotaFallback'])}")
                 if native.get("lowQuotaFallbackProvider"):
@@ -947,7 +937,6 @@ class Resolver:
                     cli_parts.append(
                         f"nativeOnTransientFail={str(cli_cfg['fallbackToNativeOnTransientFailure']).lower()}"
                     )
-                cli_parts.append(f"rework={str(cli_cfg['hasRework']).lower()}")
                 cli_parts.append(f"fallback={str(cli_cfg['hasFallback']).lower()}")
                 for variant in CLI_VARIANTS:
                     if variant in cli_cfg:
