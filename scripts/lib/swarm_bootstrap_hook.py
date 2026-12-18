@@ -24,12 +24,31 @@ OPEN_MARKER = "[AGY_FLEET_SWARM_BOOTSTRAP]"
 CLOSE_MARKER = "[/AGY_FLEET_SWARM_BOOTSTRAP]"
 
 
-def fail_open() -> int:
+def _silence_stdout() -> None:
     try:
-        sys.stdout.write("{}\n")
-        sys.stdout.flush()
-    except OSError:
+        target_fd = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != target_fd:
+            try:
+                os.dup2(devnull, target_fd)
+            finally:
+                os.close(devnull)
+    except (OSError, ValueError, AttributeError):
         pass
+
+
+def write_stdout(text: str) -> bool:
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return True
+    except OSError:
+        _silence_stdout()
+        return False
+
+
+def fail_open() -> int:
+    write_stdout("{}\n")
     return 0
 
 
@@ -243,16 +262,12 @@ def main() -> int:
         except OSError:
             marker_created = False
 
-    try:
-        sys.stdout.write(output_text)
-        sys.stdout.flush()
-    except OSError:
+    if not write_stdout(output_text):
         if marker_created and marker_path is not None:
             try:
                 marker_path.unlink()
             except OSError:
                 pass
-        return 0
     return 0
 
 

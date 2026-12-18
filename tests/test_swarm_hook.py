@@ -311,9 +311,29 @@ class SwarmBootstrapHookTest(unittest.TestCase):
         finally:
             os.close(write_fd)
         _, stderr = proc.communicate(bp_payload.encode("utf-8"))
-        self.assertEqual(proc.returncode, 0, stderr.decode("utf-8", errors="replace"))
+        stderr_text = stderr.decode("utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0, stderr_text)
+        self.assertEqual(stderr_text, "")
         bp_marker = bp_art / "scratch" / ".agy-fleet-swarm-bootstrapped"
         self.assertFalse(bp_marker.exists(), "marker must be rolled back on stdout write failure")
+
+        # Broken stdout pipe on fail_open() path also exits cleanly with empty stderr
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            fo_proc = subprocess.Popen(
+                [sys.executable, "-B", str(HOOK_PY)],
+                stdin=subprocess.PIPE,
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                env=self.env,
+            )
+        finally:
+            os.close(write_fd)
+        _, fo_stderr = fo_proc.communicate(b"{invalid")
+        fo_stderr_text = fo_stderr.decode("utf-8", errors="replace")
+        self.assertEqual(fo_proc.returncode, 0, fo_stderr_text)
+        self.assertEqual(fo_stderr_text, "")
 
     def test_git_status_dirty_truncated_and_non_git(self):
         for idx in range(55):
