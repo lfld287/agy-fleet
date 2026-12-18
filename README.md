@@ -75,8 +75,8 @@ When a user explicitly requests review by a specific CLI tool (such as `codex`,
 or a custom `review <id>` entry rather than a dedicated built-in slot.
 
 The default `roles.default.json` configures `scout` in Native mode
-(`gemini-4-hydrogen-medium`) and `worker` in Native mode
-(`gemini-4-neon-medium`) with an opt-in Codex CLI preset (`mode: "cli"`,
+(`gemini-helium-medium`) and `worker` in Native mode
+(`gemini-helium-high`) with an opt-in Codex CLI preset (`mode: "cli"`,
 Codex inline args, `outerModel: "gemini-4-hydrogen-low"`, with Native
 fallback), and enables `reviewer-codex` (Codex inline read-only args,
 `outerModel: "gemini-4-hydrogen-low"`, used in `council`) as a built-in CLI
@@ -307,7 +307,7 @@ paths, and preflight do not carry over to Pi.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-neon-medium",
+        "model": "gemini-helium-high",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {
@@ -377,7 +377,7 @@ preflight.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-neon-medium",
+        "model": "gemini-helium-high",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {
@@ -460,7 +460,7 @@ preflight.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-neon-medium",
+        "model": "gemini-helium-high",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {
@@ -505,7 +505,7 @@ preflight.
       "mode": "cli",
       "native": {
         "provider": "google",
-        "model": "gemini-4-neon-medium",
+        "model": "gemini-helium-high",
         "lowQuotaFallback": "claude-sonnet-5-5-high"
       },
       "cli": {

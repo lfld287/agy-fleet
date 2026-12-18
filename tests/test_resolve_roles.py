@@ -150,7 +150,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(worker["mode"], "native")
         self.assertEqual(worker["effectiveProvider"], "google")
         self.assertFalse(worker["requiresCliPreflight"])
-        self.assertEqual(worker["native"]["model"], "gemini-4-neon-medium")
+        self.assertEqual(worker["native"]["model"], "gemini-helium-high")
         self.assertEqual(worker["cli"]["outerModel"], "gemini-4-hydrogen-low")
         self.assertEqual(worker["cli"]["timeoutSeconds"], 600)
         self.assertEqual(worker["cli"]["preflight"]["timeoutSeconds"], 30)
@@ -162,7 +162,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(self.success("slot", "implement"), {
             "slot": "implement", "kind": "role", "target": "worker", "role": worker,
         })
-        self.assertEqual(dump["roles"]["scout"]["native"]["model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(dump["roles"]["scout"]["native"]["model"], "gemini-helium-medium")
         monitor = dump["roles"]["monitor"]
         self.assertEqual(monitor["skill"], "swarm_monitor")
         self.assertEqual(monitor["native"]["model"], "gemini-4-hydrogen-low")
@@ -428,7 +428,7 @@ class ResolveRolesTest(unittest.TestCase):
         worker = self.success("--cwd", nested, "role", "worker", env=env)
         self.assertEqual(worker["promptPath"], str(prompt))
         self.assertEqual(worker["promptSource"], "project")
-        self.assertEqual(worker["native"]["model"], "gemini-4-neon-medium")
+        self.assertEqual(worker["native"]["model"], "gemini-helium-high")
         prompt.unlink()
         prompt.parent.rmdir()
         self.write(nearest / "templates" / "codex" / "worker-codex.config.toml", "")
@@ -1206,7 +1206,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertNotIn("skill", worker)
         self.assertEqual(worker["native"], {
             "provider": "google",
-            "model": "gemini-4-neon-medium",
+            "model": "gemini-helium-high",
             "lowQuotaFallback": "claude-sonnet-5-5-high",
         })
         self.assertEqual(worker["cli"], {
@@ -1384,7 +1384,7 @@ class ResolveRolesTest(unittest.TestCase):
 
         text_res = self.invoke(*options, "summary", "--format", "text")
         self.assertEqual(text_res.returncode, 0, text_res.stderr)
-        self.assertIn("nativeProvider=google model=gemini-4-neon-medium", text_res.stdout)
+        self.assertIn("nativeProvider=google model=gemini-helium-high", text_res.stdout)
         self.assertIn("fallbackProvider=google", text_res.stdout)
         self.assertIn("fallbackBin=gemini", text_res.stdout)
         self.assertIn("fallbackOuter=gemini-4-neon-high", text_res.stdout)
