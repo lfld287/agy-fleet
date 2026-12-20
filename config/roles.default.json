@@ -166,7 +166,7 @@
       "mode": "native",
       "native": {
         "provider": "google",
-        "model": "gemini-4-hydrogen-low",
+        "model": "gemini-helium-low",
         "lowQuotaFallback": null
       },
       "cli": null

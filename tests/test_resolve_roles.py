@@ -165,7 +165,7 @@ class ResolveRolesTest(unittest.TestCase):
         self.assertEqual(dump["roles"]["scout"]["native"]["model"], "gemini-helium-medium")
         monitor = dump["roles"]["monitor"]
         self.assertEqual(monitor["skill"], "swarm_monitor")
-        self.assertEqual(monitor["native"]["model"], "gemini-4-hydrogen-low")
+        self.assertEqual(monitor["native"]["model"], "gemini-helium-low")
         self.assertEqual(self.success("slot", "monitor"), {
             "slot": "monitor", "kind": "role", "target": "monitor", "role": monitor,
         })
