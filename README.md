@@ -72,36 +72,73 @@ Invalid role IDs exit `1`, and missing or disabled roles exit `3` across
 
 ## Use a CLI explicitly
 
-`worker-codex` and `reviewer-codex` are built-in opt-in roles. For example, ask
-`/swarm Review the current diff with reviewer-codex`. Install and authenticate
-that CLI separately. The Coordinator preflights the requested CLI role before
-dispatch; a failure does not switch tools or models. To run the same helpers
-manually from the plugin root:
+[The default config](config/roles.default.json) includes only Codex CLI roles:
+`worker-codex` and `reviewer-codex`. `reviewer-claude` defaults to a Native host
+model. To opt in, ask `/swarm Review the current diff with reviewer-codex`.
+Install and authenticate Codex separately. The Coordinator preflights the
+requested CLI role before dispatch; a failure does not switch tools or models.
+To run the same helpers manually from the plugin root:
 
 ```sh
-scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex
-printf '%s\n' 'Review the current diff without modifying files.' |
+scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex &&
+  printf '%s\n' 'Review the current diff without modifying files.' |
   scripts/run-cli.sh --cwd /path/to/repo --role reviewer-codex
 ```
 
-The runner reads the task from stdin and supports `--timeout` and `--add-dir`
-for applicable roles (readonly `reviewer-*` roles reject `--add-dir`). It emits
+Plain text on stdin is the default. For stdin-mode roles, `--prompt-b64` also
+accepts canonical Base64 on stdin, without a trailing newline. This is encoding,
+not encryption, and does not work with `promptInput: arg` roles. The runner emits
 an `AGY_FLEET_CLI_RESULT_JSON` result block when the CLI command finishes or
-times out. See the [CLI guide](scripts/CLI.md) for dispatch and checks.
+times out. See the [CLI guide](scripts/CLI.md) for a Base64 example, output limits,
+and role-specific options.
 A read-only role is not a sandbox: configure the CLI's own permissions and verify
 the worktree when a review must not change it.
 
-To define a custom CLI role, put an object directly under a `worker-*` or
-`reviewer-*` key in your **user** `roles.json` (example below). Set `provider`
-to the **inner model provider**, not the CLI name, and set `outerModel` to the
-host model ID that drives the CLI. The other required fields are `binary` and
-`args`. Optional fields are `nonGitArgs`, `extraDirArgs`, `promptInput`,
-`stdinArg`, `promptPrefixArgs`, `env`, `timeoutSeconds`, and `preflight`.
-`args` is an argv array, not a shell command. Readonly `reviewer-*` CLI roles
-may not configure `extraDirArgs` or write-permission / write-sandbox flags. CLI definitions can execute local
-programs, including preflight commands. Trust the plugin and user definitions
-before using them; never copy unknown binaries, arguments, or environment values
-into your user file. There is no opt-in for project CLI or project prompts.
+### Minimal custom CLI configuration
+
+Add a `worker-*` or `reviewer-*` object to your **user** `roles.json`, for example:
+
+```json
+{
+  "reviewer-local": {
+    "provider": "openai",
+    "outerModel": "gemini-4-hydrogen-low",
+    "binary": "codex",
+    "args": ["exec", "-s", "read-only"],
+    "stdinArg": "-"
+  }
+}
+```
+
+Set `provider` to the **inner model provider**, not the CLI name, and `outerModel`
+to an available host model ID. `binary` and `args` are also required; `args` is
+an argv array, not a shell command. `stdinArg` tells Codex to read the prompt
+from stdin (the default `promptInput`). Other optional fields are `nonGitArgs`,
+`extraDirArgs`, `promptInput`, `promptPrefixArgs`, `env`, `timeoutSeconds`, and
+`preflight`. Read-only `reviewer-*` roles reject `extraDirArgs` and write-sandbox
+flags, including Codex `-c sandbox_mode=...` values other than `read-only`.
+CLI definitions (including preflight) can execute local programs. Review the
+plugin and user definitions before using them; project files cannot define CLI
+roles or prompts.
+
+### Council and review checks
+
+For an explicit `/council`, validate the three reviewer bindings before dispatch.
+With the default bindings, only `reviewer-codex` needs preflight:
+
+```sh
+scripts/resolve-roles.sh --cwd /path/to/repo council-check reviewer reviewer-claude reviewer-codex &&
+  scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex
+```
+
+`council-check` verifies distinct providers and lists CLI roles in
+`preflightRequired`; it does not run them. Preflight **each** listed role if
+bindings differ from the defaults. If a check fails, stop rather than substitute.
+
+After writers stop, the Coordinator or an inner reviewer can inspect staged,
+unstaged, and untracked changes with `scripts/safe-diff.sh --cwd /path/to/repo`.
+It compares raw content; even an unchanged oversized file can be left unchecked
+and cause exit `1`. An incomplete snapshot is not sufficient for acceptance.
 
 ## Migrate from Schema v2
 
@@ -169,3 +206,32 @@ error must be fixed before dispatch, not treated as permission to pick a fallbac
 
 In single-agent use, `invoke_subagent` discovers the plugin's static agents;
 adding an entry to `roles.json` does not register a new agent with the host.
+See [DESIGN.md](DESIGN.md) for the host, hook, and configuration contracts.
+
+## Local tests and troubleshooting
+
+Run the full local suite from the plugin root. This is the shared test entry
+point, including checks for broken relative documentation links:
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Helper succeeded. For `safe-diff.sh`, the snapshot is complete, not necessarily clean. |
+| `1` | Invalid role ID/configuration, invalid directory passed to `resolve-roles.sh --cwd`, wrong role mode, or execution/preflight failure (including preflight timeout). Also: invalid council membership/provider coverage, or incomplete/unavailable `safe-diff.sh` snapshot. |
+| `2` | Invalid command usage or input: for example, an invalid directory passed to `preflight-cli.sh --cwd` or `run-cli.sh --cwd`, a malformed prompt, or a disallowed `--add-dir`. |
+| `3` | Role missing or disabled (for `council-check`, a simultaneous configuration error takes precedence as `1`). |
+| `5` | Read-only CLI exited successfully but stdout is empty after applying the display limit (`emptyOutput: true` in the result JSON). |
+| `124` | CLI run timed out (not a preflight timeout). |
+| `127` | `resolve-roles.sh`, `preflight-cli.sh`, or `run-cli.sh` cannot find `python3` on the filtered PATH; preflight and run also return `127` if the configured CLI binary is not executable or cannot be found. |
+
+- `CONFIG_ERROR:` in bootstrap output: run
+  `scripts/resolve-roles.sh --cwd /path/to/repo validate`, fix the reported
+  layer/key, and resolve the role again before dispatch.
+- Preflight timeout: run `scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex`
+  for the affected role and inspect stderr. Check installation, authentication,
+  and whether the configured check completes without interaction. If the check
+  legitimately needs more time, review `preflight.timeoutSeconds` in trusted
+  user configuration; `run-cli.sh --timeout` does not change it.

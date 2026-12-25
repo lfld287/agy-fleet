@@ -2,18 +2,22 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shlex
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS_JSON = ROOT / "hooks.json"
 HOOK_SH = ROOT / "scripts" / "swarm-bootstrap-hook.sh"
 HOOK_PY = ROOT / "scripts" / "lib" / "swarm_bootstrap_hook.py"
+sys.path.insert(0, str(HOOK_PY.parent))
+import git_safe  # noqa: E402
 
 
 def git(cwd, *args):
@@ -32,6 +36,61 @@ def roles_block(text):
     return text.split("## roles summary (untrusted data)\n", 1)[1].split(
         "\n\n## swarm-addon\n", 1
     )[0]
+
+
+class GitSafeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name).resolve()
+        self.executable = self.directory / "git"
+
+    def fake_git(self, commands):
+        self.executable.write_text(f"#!/bin/bash\n{commands}\n", encoding="utf-8")
+        self.executable.chmod(0o755)
+
+    def invoke(self, *, seconds=2, **kwargs):
+        with patch.dict(os.environ, PATH=f":relative::{self.directory}"):
+            return git_safe.run_git(self.directory, ("status",),
+                                    deadline=time.monotonic() + seconds, **kwargs)
+
+    def test_exact_fit_truncation_and_nonzero_after_overflow(self):
+        self.fake_git("printf 1234; printf abcd >&2")
+        self.assertEqual(self.invoke(max_bytes=4), (b"1234", False))
+        self.fake_git("printf 12345; printf abcd >&2")
+        with self.assertRaisesRegex(git_safe.GitError, "stdout exceeded"):
+            self.invoke(max_bytes=4)
+        self.assertEqual(self.invoke(max_bytes=4, allow_truncate=True), (b"1234", True))
+        self.fake_git("printf 12345; exit 5")
+        with self.assertRaisesRegex(git_safe.GitError, "exited unsuccessfully"):
+            self.invoke(max_bytes=4, allow_truncate=True)
+        self.fake_git("printf 1234; printf abcde >&2")
+        with self.assertRaisesRegex(git_safe.GitError, "stderr exceeded"):
+            self.invoke(max_bytes=4, allow_truncate=True)
+
+    def test_stderr_rejection_is_opt_in_and_redacted(self):
+        self.fake_git("printf result; printf secret-diagnostic >&2")
+        self.assertEqual(self.invoke(), (b"result", False))
+        with self.assertRaisesRegex(git_safe.GitError, "Git emitted diagnostics on stderr") as caught:
+            self.invoke(reject_stderr=True)
+        self.assertNotIn("secret-diagnostic", str(caught.exception))
+        self.fake_git("printf result")
+        self.assertEqual(self.invoke(reject_stderr=True), (b"result", False))
+
+    def test_timeout_when_child_holds_both_streams_open(self):
+        self.fake_git("/bin/sleep 10 &\nexit 0")
+        start = time.monotonic()
+        with self.assertRaises(git_safe.GitTimeout):
+            self.invoke(seconds=0.2)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_no_relative_only_path_or_expired_deadline(self):
+        self.fake_git("printf nonempty")
+        with patch.dict(os.environ, PATH=":relative::"):
+            with self.assertRaisesRegex(git_safe.GitError, "no absolute PATH"):
+                git_safe.run_git(self.directory, ("status",), deadline=time.monotonic() + 2)
+        with self.assertRaises(git_safe.GitTimeout):
+            self.invoke(seconds=0)
 
 
 class SwarmBootstrapHookTest(unittest.TestCase):
@@ -62,12 +121,13 @@ class SwarmBootstrapHookTest(unittest.TestCase):
         )
         self.env.pop("AGY_FLEET_DEFAULT_CONFIG", None)
 
-    def run_hook(self, payload, *, env=None, executable=HOOK_SH):
+    def run_hook(self, payload, *, env=None, executable=HOOK_SH, cwd=None):
         stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
         return subprocess.run(
             [str(executable)],
             input=stdin_text,
             env=self.env if env is None else env,
+            cwd=cwd,
             capture_output=True,
             text=True,
             check=False,
@@ -147,6 +207,7 @@ class SwarmBootstrapHookTest(unittest.TestCase):
             ),
             '{"invocationNum":1,"lastUserInput":"/swarm"}',
             '{"invocationNum": 1, "lastUserInput": "/swarm"}',
+            self.make_payload(invocationNum=3, other='escape: \\" and \\'),
             "not-json",
         ]
         for payload in cases:
@@ -157,6 +218,50 @@ class SwarmBootstrapHookTest(unittest.TestCase):
             probe_log.exists(),
             "fast-path must not invoke python3 for non-/swarm or invocationNum != 0 inputs",
         )
+
+    def test_bash_invocation_shortcut_ignores_quoted_and_nested_keys(self):
+        cases = [
+            self.make_payload(lastUserInput='/swarm inspect "invocationNum": 1'),
+            self.make_payload(lastUserInput='/swarm inspect {"invocationNum": 1}'),
+            self.make_payload(extra={"invocationNum": 1}),
+            self.make_payload(extra=[{"invocationNum": 1}]),
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                payload.pop("invocationNum")
+                payload.pop("artifactDirectoryPath")
+                proc = self.run_hook(payload)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("injectSteps", json.loads(proc.stdout))
+
+        # The actual parser accepts -0 and the last of duplicate (including
+        # escaped) keys. The shell must not outrank that interpretation.
+        for keys in ('"invocationNum":-0', r'"invocationNum":1,"\u0069nvocationNum":0'):
+            with self.subTest(keys=keys):
+                rest = json.dumps({"cwd": str(self.repo), "lastUserInput": "/swarm"})
+                proc = self.run_hook("{" + keys + "," + rest[1:])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("injectSteps", json.loads(proc.stdout))
+
+    def test_bash_sanitizes_path_for_python_and_readlink(self):
+        relative_bin = self.base / "relative-bin"
+        relative_bin.mkdir()
+        probe_log = self.base / "unsafe-wrapper-command"
+        for directory in (self.base, relative_bin):
+            for program in ("python3", "readlink"):
+                fake = directory / program
+                fake.write_text(f'#!/bin/bash\nprintf bad > "{probe_log}"\nexit 99\n', encoding="utf-8")
+                fake.chmod(0o755)
+        link = self.base / "hook-link"
+        link.symlink_to(HOOK_SH)
+
+        for path, injected in ((f":relative-bin::{self.env['PATH']}", True), (":relative-bin:", False)):
+            with self.subTest(path=path):
+                proc = self.run_hook(self.make_payload(), env=dict(self.env, PATH=path),
+                                     executable=link, cwd=self.base)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual("injectSteps" in json.loads(proc.stdout), injected)
+                self.assertFalse(probe_log.exists())
 
     def test_multiline_json_unicode_escapes_and_subagent_guard(self):
         # Subagent / worker guard: rootConversationId != conversationId must return {}
@@ -337,6 +442,91 @@ class SwarmBootstrapHookTest(unittest.TestCase):
         fo_stderr_text = fo_stderr.decode("utf-8", errors="replace")
         self.assertEqual(fo_proc.returncode, 0, fo_stderr_text)
         self.assertEqual(fo_stderr_text, "")
+
+    def test_marker_dangling_symlink_is_not_followed(self):
+        marker = self.artifact_dir / "scratch" / ".agy-fleet-swarm-bootstrapped"
+        marker.parent.mkdir()
+        target = self.base / "missing-target"
+        marker.symlink_to(target)
+        proc = self.run_hook(self.make_payload())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {})
+        self.assertEqual(marker.readlink(), target)
+        self.assertFalse(target.exists())
+
+    def test_git_status_isolates_environment_fsmonitor_and_filters(self):
+        filter_log = self.base / "filter-ran"
+        monitor_log = self.base / "monitor-ran"
+        monitor = self.base / "monitor-probe"
+        driver = self.base / "filter-probe"
+        for script, log in ((monitor, monitor_log), (driver, filter_log)):
+            script.write_text(f"#!/bin/bash\nprintf ran > {shlex.quote(str(log))}\n", encoding="utf-8")
+            script.chmod(0o755)
+        git(self.repo, "config", "core.fsmonitor", str(monitor))
+        git(self.repo, "config", "filter.Mixed.Name.clean", shlex.quote(str(driver)))
+        git(self.repo, "config", "filter.Mixed.Name.process", shlex.quote(str(driver)))
+        git(self.repo, "config", "filter.Mixed.Name.required", "true")
+        (self.repo / ".gitattributes").write_text("README.md filter=Mixed.Name\n", encoding="utf-8")
+        readme = self.repo / "README.md"
+        readme.write_text("dirty\n", encoding="utf-8")
+        prior = time.time() - 60
+        os.utime(readme, (prior, prior))
+
+        env = dict(self.env, GIT_DIR=str(self.base / "fake-git-dir"),
+                   GIT_INDEX_FILE=str(self.base / "fake-index"),
+                   GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsmonitor",
+                   GIT_CONFIG_VALUE_0=str(monitor))
+        proc = self.run_hook(self.make_payload(), env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = json.loads(proc.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(" M README.md", text)
+        self.assertFalse(monitor_log.exists())
+        self.assertFalse(filter_log.exists())
+
+    def test_git_warnings_fail_closed_without_disclosing_output(self):
+        probe_dir = self.base / "git-probe-bin"
+        probe_dir.mkdir()
+        fake_git = probe_dir / "git"
+        status_log = self.base / "status-ran"
+        fake_git.write_text(
+            '#!/bin/bash\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    config|status)\n'
+            '      if [[ "$arg" == status ]]; then\n'
+            f'        printf ran > {shlex.quote(str(status_log))}\n'
+            '        printf "?? private-filename\\n"\n'
+            '      fi\n'
+            '      if [[ "$arg" == "$WARN_GIT_QUERY" ]]; then\n'
+            '        printf "private-diagnostic\\n" >&2\n'
+            '      fi\n'
+            '      exit 0 ;;\n'
+            '  esac\n'
+            'done\n'
+            'exit 1\n',
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o755)
+        payload = self.make_payload()
+        payload.pop("artifactDirectoryPath")
+        for warned_query in ("config", "status"):
+            with self.subTest(warned_query=warned_query):
+                env = dict(self.env, PATH=f"{probe_dir}:{self.env['PATH']}", WARN_GIT_QUERY=warned_query)
+                proc = self.run_hook(payload, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                text = json.loads(proc.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("~~~~text\nnot-a-git-repo\n~~~~", text)
+                self.assertNotIn("private-", text)
+                self.assertEqual(status_log.exists(), warned_query == "status")
+
+    def test_unsafe_filter_name_fails_before_status(self):
+        with (self.repo / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write('\n[filter "driver with space"]\n\tclean = false\n')
+        proc = self.run_hook(self.make_payload())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = json.loads(proc.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("~~~~text\nnot-a-git-repo\n~~~~", text)
 
     def test_git_status_dirty_truncated_and_non_git(self):
         for idx in range(55):

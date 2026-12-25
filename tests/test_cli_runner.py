@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -138,6 +139,17 @@ class CliRunnerTest(unittest.TestCase):
         self.assertEqual(body, "reviewed\n")
         self.assertEqual(payload["binary"], str(self.bin / "codex"))
 
+    def test_placeholder_expansion_does_not_reinterpret_replacements(self):
+        text = "{binary}|{workdir}|{pluginRoot}|{dir}|{unknown}|{workdir}"
+        values = dict(binary="/tool/{workdir}", workdir="/workspace/{pluginRoot}/{dir}")
+        expected = f"/tool/{{workdir}}|/workspace/{{pluginRoot}}/{{dir}}|{ROOT}"
+        suffix = "|{unknown}|/workspace/{pluginRoot}/{dir}"
+        self.assertEqual(run_cli.substitute_placeholders(text, **values), expected + "|{dir}" + suffix)
+        self.assertEqual(
+            run_cli.substitute_placeholders(text, **values, extra_dir="/extra/{workdir}/{dir}"),
+            expected + "|/extra/{workdir}/{dir}" + suffix,
+        )
+
     def test_preflight_env_argv_and_failures(self):
         tool = self.stub("printf '%s|%s|%s\\n' \"$VALUE\" \"$PWD\" \"$1\" >&2\nexit \"$STATUS\"\n")
         literal = "; $(exit 91)"
@@ -158,6 +170,30 @@ class CliRunnerTest(unittest.TestCase):
                     self.assertEqual(proc.returncode, 1, proc.stderr)
                     self.assertIn(error, proc.stderr)
                     self.assertIn(expected, proc.stderr)
+
+    def test_preflight_matches_output_discarded_from_bounded_diagnostics(self):
+        self.stub("printf 'HEAD%080000dNEEDLE%080000dTAIL' 1 2 >&2\nexit \"$STATUS\"\n")
+        for status, expected, error in (
+            ("0", "NEEDLE", None), ("0", "not present", "did not contain"),
+            ("9", "NEEDLE", "exited 9"),
+        ):
+            with self.subTest(status=status, expected=expected):
+                self.configure(**{WORKER: self.cli(preflight={
+                    "command": ["{binary}"], "env": {"STATUS": status}, "outputContains": expected,
+                })})
+                proc = self.invoke(PREFLIGHT)
+                if error is None:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stderr, "")
+                else:
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    headline, _, body = proc.stderr.partition("\n")
+                    self.assertIn(error, headline)
+                    self.assertTrue(body.startswith("HEAD"))
+                    self.assertTrue(body.endswith("TAIL\n"))
+                    self.assertNotIn("NEEDLE", body)
+                    self.assertIn("truncated", body)
+                    self.assertLessEqual(len(body.encode("utf-8")), run_cli.DEFAULT_MAX_OUTPUT_BYTES + 1)
 
     def test_runner_args_stdin_and_git_detection(self):
         stub = self.bin / "fleet-test-stub"
@@ -180,9 +216,44 @@ class CliRunnerTest(unittest.TestCase):
         self.assertEqual(self.invoke(RUNNER, "worker-arg", "--add-dir", extra).returncode, 2)
         self.assertEqual(self.invoke(RUNNER, "worker-arg", stdin="  \n").returncode, 2)
         self.assertEqual(self.invoke(RUNNER, "worker-arg", "--timeout", 0).returncode, 2)
-        subprocess.run([str(self.bin / "git"), "init", str(self.workdir)], env=self.env, check=True, capture_output=True)
+        foreign = self.base / "other repo"
+        git_init = [str(self.bin / "git"), "init"]
+        subprocess.run(git_init + [str(foreign)], env=self.env, check=True, capture_output=True)
+        body, _ = self.result(self.invoke(
+            RUNNER, WORKER, stdin=prompt,
+            env=dict(self.env, GIT_DIR=str(foreign / ".git"), GIT_WORK_TREE=str(self.workdir)),
+        ), 0)
+        self.assertEqual(json.loads(body)[0], fixed_args + ["--no-git", "-"])
+        subprocess.run(git_init + [str(self.workdir)], env=self.env, check=True, capture_output=True)
         body, _ = self.result(self.invoke(RUNNER, "worker-arg", stdin=prompt), 0)
         self.assertEqual(json.loads(body), [fixed_args + ["-p", prompt], "", str(self.workdir), "role"])
+
+    def test_prompt_b64_preserves_unicode_and_shell_metacharacters_on_stdin_only(self):
+        stub = self.bin / "fleet-test-stub"
+        self.write(stub, "#!/usr/bin/env python3\nimport json, sys\n"
+                         "print(json.dumps([sys.argv[1:], sys.stdin.buffer.read().decode('utf-8')]))\n")
+        stub.chmod(0o755)
+        self.configure(**{WORKER: self.cli(stdinArg="-")})
+        prompt = "读 'quotes'; \"$HOME\" $(exit 91)\r\n\x00end\n"
+        encoded = base64.b64encode(prompt.encode("utf-8")).decode("ascii")
+        body, _ = self.result(self.invoke(RUNNER, WORKER, "--prompt-b64", stdin=encoded), 0)
+        self.assertEqual(json.loads(body), [["-"], prompt])
+
+    def test_prompt_b64_rejects_invalid_inputs_and_argv_roles_before_launch(self):
+        self.stub("printf 'ran\\n' > invoked.txt\n")
+        for encoded in ("$INVALID", "Zg", "Zg===", "Zh==", "Zg==\n", "Z g==", "/w==", "", "IAo="):
+            with self.subTest(encoded=encoded):
+                proc = self.invoke(RUNNER, WORKER, "--prompt-b64", stdin=encoded)
+                self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+                self.assertIn("prompt", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertFalse((self.workdir / "invoked.txt").exists())
+        self.configure(**{WORKER: self.cli(promptInput="arg")})
+        proc = self.invoke(RUNNER, WORKER, "--prompt-b64", stdin="Zg==")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("promptInput: stdin", proc.stderr)
+        self.assertFalse((self.workdir / "invoked.txt").exists())
+        self.assertEqual(self.invoke(PREFLIGHT, WORKER, "--prompt-b64").returncode, 2)
 
     def test_exit_codes_empty_review_and_no_alternate_cli(self):
         alternate = self.stub("printf 'unexpected retry\\n'\n", self.bin / "alternate")
@@ -207,6 +278,46 @@ class CliRunnerTest(unittest.TestCase):
         self.assertIn("truncated", body)
         self.assertLessEqual(len(body.encode("utf-8")), 301)
         self.assertFalse(payload["emptyOutput"])
+
+    def test_long_stdin_and_both_output_streams_are_drained_with_independent_limits(self):
+        stub = self.bin / "fleet-test-stub"
+        self.write(stub, "#!/usr/bin/env python3\nimport sys\n"
+                         "sys.stdout.buffer.write(b'OUT-HEAD-' + b'x' * 2000000)\n"
+                         "sys.stderr.buffer.write(b'ERR-HEAD-' + b'y' * 2000000 + b'-ERR-TAIL')\n"
+                         "sys.stderr.flush()\n"
+                         "print(f'-OUT-TAIL-{len(sys.stdin.buffer.read())}')\n")
+        stub.chmod(0o755)
+        proc = self.invoke(RUNNER, WORKER, "--max-output-bytes", 200, "--timeout", 6, stdin="q" * 1000000)
+        body, payload = self.result(proc, 0)
+        self.assertEqual(payload["exitCode"], 0)
+        self.assertTrue(body.startswith("OUT-HEAD-"))
+        self.assertTrue(body.endswith("-OUT-TAIL-1000000\n"))
+        self.assertIn("truncated", body)
+        self.assertLessEqual(len(body.encode("utf-8")), 201)
+        self.assertTrue(proc.stderr.startswith("ERR-HEAD-"))
+        self.assertTrue(proc.stderr.endswith("-ERR-TAIL\n"))
+        self.assertIn("truncated", proc.stderr)
+        self.assertLessEqual(len(proc.stderr.encode("utf-8")), run_cli.DEFAULT_MAX_OUTPUT_BYTES + 1)
+
+    def test_child_may_close_stdin_while_runner_is_writing(self):
+        self.stub("exec 0<&-\nprintf 'not reading prompt\\n'\n")
+        body, _ = self.result(self.invoke(RUNNER, stdin="p" * 1000000), 0)
+        self.assertEqual(body, "not reading prompt\n")
+
+    def test_capture_matches_after_incremental_utf8_decode_and_counts_rendered_bytes(self):
+        capture = run_cli._OutputCapture(64, "A中B\ufffd")
+        chunks = [b"HEAD" + b"x" * 100, b"A\xe4", b"\xb8", b"\xadB\xff", b"y" * 100 + b"TAIL"]
+        for chunk in chunks:
+            capture.feed(chunk)
+        rendered = capture.render()
+        self.assertTrue(capture.found)
+        self.assertTrue(rendered.startswith("HEAD"))
+        self.assertTrue(rendered.endswith("TAIL"))
+        self.assertNotIn("A中B\ufffd", rendered)
+        self.assertIn("truncated 152 bytes", rendered)
+        self.assertEqual(len(rendered.encode("utf-8")), 64)
+        self.assertLessEqual(len(capture.head), 64)
+        self.assertLessEqual(sum(map(len, capture.tail)), 32)
 
     def test_project_cannot_configure_or_replace_cli_even_with_old_env(self):
         self.stub("printf 'should not run\\n'\n")
@@ -283,7 +394,8 @@ class CliRunnerTest(unittest.TestCase):
             self.assertIn("python3 is required", proc.stderr)
 
     def start_child_stub(self):
-        self.stub("sleep 30 &\nchild=$!\ntrap 'wait \"$child\"; exit 0' TERM\n"
+        self.stub("printf 'partial stdout\\n'; printf 'partial stderr\\n' >&2\n"
+                  "sleep 30 &\nchild=$!\ntrap 'wait \"$child\"; exit 0' TERM\n"
                   "printf '%s\\n' \"$child\" > grandchild.pid\nwait \"$child\"\n")
         return self.workdir / "grandchild.pid"
 
@@ -295,7 +407,10 @@ class CliRunnerTest(unittest.TestCase):
     def test_timeout_kills_entire_process_group(self):
         child = self.start_child_stub()
         self.configure(**{WORKER: self.cli(timeoutSeconds=30)})
-        _, payload = self.result(self.invoke(RUNNER, WORKER, "--timeout", 1), 124)
+        proc = self.invoke(RUNNER, WORKER, "--timeout", 1)
+        body, payload = self.result(proc, 124)
+        self.assertEqual(body, "partial stdout\n")
+        self.assertIn("partial stderr\n", proc.stderr)
         self.assertTrue(payload["timedOut"])
         self.assertEqual(payload["exitCode"], 124)
         self.assert_child_gone(child)
@@ -306,6 +421,7 @@ class CliRunnerTest(unittest.TestCase):
         proc = self.invoke(PREFLIGHT)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("timed out", proc.stderr)
+        self.assertIn("partial stdout\npartial stderr", proc.stderr)
         self.assert_child_gone(child)
 
     def test_preflight_sigterm_kills_entire_process_group(self):
@@ -401,16 +517,21 @@ class CliRunnerTest(unittest.TestCase):
                     self.assertIn(expected_text, proc.stderr)
 
     def test_detect_git_worktree_handles_probe_failures(self):
-        with patch.object(run_cli.subprocess, "run", side_effect=OSError("no git")):
-            self.assertFalse(run_cli.detect_git_worktree(self.workdir))
-        for code, stdout, expected in (
-            (128, b"true\n", False),
-            (0, b"false\n", False),
-            (0, b"true\n", True),
+        for error in ("cannot start git", "git exited 128", "git timed out"):
+            with self.subTest(error=error), patch.object(
+                run_cli.git_safe, "run_git", side_effect=run_cli.git_safe.GitError(error),
+            ):
+                self.assertFalse(run_cli.detect_git_worktree(self.workdir))
+        for stdout, truncated, expected in (
+            (b"true\n", True, False),
+            (b"false\n", False, False),
+            (b"true\n", False, True),
         ):
-            fake = subprocess.CompletedProcess(["git"], code, stdout=stdout, stderr=b"")
-            with patch.object(run_cli.subprocess, "run", return_value=fake):
+            with self.subTest(stdout=stdout, truncated=truncated), patch.object(
+                run_cli.git_safe, "run_git", return_value=(stdout, truncated),
+            ) as probe, patch.object(run_cli.time, "monotonic", return_value=100.0):
                 self.assertEqual(run_cli.detect_git_worktree(self.workdir), expected)
+                probe.assert_called_once_with(self.workdir, ["rev-parse", "--is-inside-work-tree"], deadline=102.0)
 
 
 if __name__ == "__main__":

@@ -76,6 +76,26 @@ def _project_root(cwd):
     raise ConfigError(f"project: {path}: --cwd must be an existing accessible directory")
 
 
+def _open_config(target):
+    # Walk the canonical path one component at a time. O_NOFOLLOW on only the
+    # final open would still allow swapping a resolved parent for a symlink.
+    search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+    directory_flags = search | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open(target.anchor, directory_flags)
+    try:
+        for part in target.parts[1:-1]:
+            child_fd = os.open(part, directory_flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child_fd
+        # Opening a FIFO swapped in during resolution must not hang before fstat.
+        try:
+            return os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        except PermissionError:
+            raise ConfigError("expected a readable regular file") from None
+    finally:
+        os.close(parent_fd)
+
+
 def _read_layer(path, source, project_root):
     try:
         path.lstat()
@@ -90,14 +110,17 @@ def _read_layer(path, source, project_root):
         target = path.resolve(strict=True)
         if project_root is not None and not target.is_relative_to(project_root):
             raise ConfigError("project config must stay within the repository")
-        mode = target.stat().st_mode
-        if not stat.S_ISREG(mode) or not mode & 0o444:
+        if target == target.parent:
             raise ConfigError("expected a readable regular file")
-        document = json.loads(
-            target.read_text(encoding="utf-8"),
-            object_pairs_hook=_unique_object,
-            parse_constant=_invalid_constant,
-        )
+        fd = _open_config(target)
+        try:
+            mode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(mode) or not mode & 0o444:
+                raise ConfigError("expected a readable regular file")
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
+                document = json.load(stream, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        finally:
+            os.close(fd)
         if not isinstance(document, dict):
             raise ConfigError("expected a JSON object")
         for key in LEGACY_KEYS:
@@ -125,6 +148,17 @@ def _tagged_args(field, items):
     return [(field, item) for item in items]
 
 
+def _config_atom(value):
+    # Normalize TOML spelling for the simple ASCII key and sandbox values we
+    # recognize, without trying to interpret general Codex config overrides.
+    value = value.strip()
+    if value.startswith('"'):
+        value = re.sub(r"\\\s*\r?\n\s*", "", value)
+        value = re.sub(r"\\(?:u00|U000000)[0-7][0-9a-fA-F]",
+                       lambda match: chr(int(match[0][2:], 16)), value)
+    return value.strip("\"'").strip()
+
+
 def _validate_readonly_args(tagged_argv, fail):
     for index, (field, arg) in enumerate(tagged_argv):
         if arg == "--":
@@ -138,6 +172,15 @@ def _validate_readonly_args(tagged_argv, fail):
         for prefix in ("--sandbox=", "-s=", "-s"):
             if arg.startswith(prefix) and arg[len(prefix):] in WRITE_SANDBOX_MODES:
                 fail(field, "readonly reviewer roles may not configure write sandbox modes")
+        if arg in ("-c", "--config"):
+            override = tagged_argv[index + 1][1] if index + 1 < len(tagged_argv) else ""
+        else:
+            override = next((arg[len(prefix):] for prefix in ("--config=", "-c=", "-c")
+                             if arg.startswith(prefix)), "")
+        key, _, value = override.partition("=")
+        if (_config_atom(key) == "sandbox_mode"
+                and _config_atom(value.split("#", 1)[0]) in WRITE_SANDBOX_MODES):
+            fail(field, "readonly reviewer roles may not configure write sandbox modes")
 
 
 def _validate_cli(config, location, *, readonly=False):
@@ -282,6 +325,40 @@ def resolve(bindings: dict[str, str | dict], role_id: str) -> dict:
     return result
 
 
+def council_check(bindings: dict[str, str | dict], role_ids: list[str]) -> dict:
+    """Check council membership offline; CLI members still need preflight."""
+    if len(role_ids) != 3:
+        raise ConfigError("council-check requires exactly three reviewer roles")
+    roles = []
+    seen = {}
+    errors = []
+    unavailable = []
+    for index, role_id in enumerate(role_ids, start=1):
+        match = ROLE_ID.fullmatch(role_id)
+        if not match or match[1] != "reviewer":
+            errors.append(f"member {index}: expected a reviewer or reviewer-* role ID")
+            continue
+        try:
+            role = resolve(bindings, role_id)
+        except UnavailableRole as error:
+            unavailable.append(str(error))
+            continue
+        except ConfigError as error:
+            errors.append(str(error))
+            continue
+        roles.append(role)
+        provider = role["provider"]
+        first_member = seen.setdefault(provider.casefold(), index)
+        if first_member != index:
+            errors.append(f"member {index} ({role_id}): provider {provider} duplicates member {first_member}")
+    if errors:
+        raise ConfigError("\n".join(errors + unavailable))
+    if unavailable:
+        raise UnavailableRole("\n".join(unavailable))
+    return {"ok": True, "roles": roles,
+            "preflightRequired": [role["id"] for role in roles if role["mode"] == "cli"]}
+
+
 def summary_text(bindings: dict[str, str | dict]) -> str:
     lines = []
     for role in BASE_ROLES:
@@ -299,6 +376,8 @@ def main() -> int:
     summary = commands.add_parser("summary", allow_abbrev=False)
     summary.add_argument("--format", choices=("text",), default="text")
     commands.add_parser("role", allow_abbrev=False).add_argument("role_id", metavar="ID")
+    council = commands.add_parser("council-check", allow_abbrev=False)
+    council.add_argument("role_ids", metavar="REVIEWER", nargs=3)
     args = cli.parse_args()
 
     try:
@@ -306,7 +385,12 @@ def main() -> int:
         if args.command == "summary":
             sys.stdout.write(summary_text(bindings))
         else:
-            result = resolve(bindings, args.role_id) if args.command == "role" else {"ok": True}
+            if args.command == "role":
+                result = resolve(bindings, args.role_id)
+            elif args.command == "council-check":
+                result = council_check(bindings, args.role_ids)
+            else:
+                result = {"ok": True}
             print(json.dumps(result, separators=(",", ":")))
     except UnavailableRole as error:
         print(error, file=sys.stderr)

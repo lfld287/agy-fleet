@@ -6,13 +6,14 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
+import time
 
 SCRIPT_LIB_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_LIB_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_LIB_DIR))
 
+import git_safe  # noqa: E402
 import resolve_roles  # noqa: E402
 
 
@@ -112,25 +113,24 @@ def format_untrusted_block(text: str) -> str:
 
 
 def read_git_status(workdir: str) -> str:
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    deadline = time.monotonic() + 2
     try:
-        result = subprocess.run(
-            ["git", "-c", "core.quotePath=true", "-C", workdir, "status", "--short"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
+        filters = git_safe.filter_overrides(workdir, deadline=deadline)
+        # Do not recurse into submodules, whose filters were not enumerated.
+        stdout, truncated = git_safe.run_git(
+            workdir, ("status", "--short", "--ignore-submodules=all"),
+            deadline=deadline, overrides=[*filters, "core.quotePath=true"],
+            allow_truncate=True, reject_stderr=True,
         )
-    except subprocess.TimeoutExpired:
+    except git_safe.GitTimeout:
         return "git-status-timeout"
-    except (OSError, ValueError):
+    except git_safe.GitError:
         return "not-a-git-repo"
 
-    if result.returncode != 0:
-        return "not-a-git-repo"
-
-    lines = result.stdout.splitlines()
+    if truncated:
+        complete_lines = stdout.rpartition(b"\n")[0].decode("utf-8", errors="replace").splitlines()
+        return "\n".join([*complete_lines[:MAX_GIT_STATUS_LINES], "... (truncated)"])
+    lines = stdout.decode("utf-8", errors="replace").splitlines()
     if not lines:
         return "clean"
     if len(lines) > MAX_GIT_STATUS_LINES:
@@ -238,7 +238,7 @@ def main() -> int:
             marker_path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(
                 str(marker_path),
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
                 0o644,
             )
             try:

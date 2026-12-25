@@ -141,6 +141,51 @@ class ResolveRolesTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "project config must stay within the repository"):
             self.bindings()
 
+    def test_config_symlink_within_project_is_supported(self):
+        target = self.repo / "project-roles.json"
+        self.write(target, {"worker": "google/from-link"})
+        self.project.parent.mkdir(parents=True)
+        self.project.symlink_to(target)
+        self.assertEqual(self.bindings()["worker"], "google/from-link")
+
+    def test_config_open_rejects_symlink_swaps_after_resolution(self):
+        outside_file = self.tmp / "outside" / self.project.name
+        self.write(outside_file, {"worker": "google/outside"})
+        original_open = os.open
+        for swap_parent in (False, True):
+            with self.subTest(swap_parent=swap_parent):
+                self.write(self.project, {"worker": "google/inside"})
+                victim = self.project.parent if swap_parent else self.project
+                link_target = outside_file.parent if swap_parent else outside_file
+                saved = victim.with_name(victim.name + ".original")
+
+                def swap_on_open(name, flags, *args, **kwargs):
+                    if name == victim.name:
+                        victim.rename(saved)
+                        victim.symlink_to(link_target, target_is_directory=swap_parent)
+                    return original_open(name, flags, *args, **kwargs)
+
+                with patch.object(resolve_roles.os, "open", side_effect=swap_on_open):
+                    with self.assertRaisesRegex(ConfigError, "cannot read config"):
+                        self.bindings()
+                self.assertTrue(victim.is_symlink(), "swap did not occur")
+                victim.unlink()
+                saved.rename(victim)
+
+    def test_config_fifo_is_opened_nonblocking_and_rejected(self):
+        self.project.parent.mkdir(parents=True)
+        os.mkfifo(self.project)
+        original_open = os.open
+
+        def check_nonblocking(name, flags, *args, **kwargs):
+            if name == self.project.name:
+                self.assertTrue(flags & os.O_NONBLOCK, "opening a FIFO would hang")
+            return original_open(name, flags, *args, **kwargs)
+
+        with patch.object(resolve_roles.os, "open", side_effect=check_nonblocking):
+            with self.assertRaisesRegex(ConfigError, "readable regular file"):
+                self.bindings()
+
     def test_worktree_root_and_non_git_scope(self):
         (self.repo / ".git").rmdir()
         (self.repo / ".git").write_text("gitdir: ../metadata\n", encoding="utf-8")
@@ -274,6 +319,48 @@ class ResolveRolesTests(unittest.TestCase):
                      ("slot", "implement"), ("review", "council"), ("cli-roles",), ("role",)):
             self.assertEqual(self.invoke(*args, pass_cwd=False).returncode, 2, args)
 
+    def test_council_check_resolves_metadata_without_running_cli_or_preflight(self):
+        role_ids = ("reviewer", "reviewer-claude", "reviewer-codex")
+        self.write(self.user, {
+            "reviewer": "google/gemini", "reviewer-claude": "anthropic/claude",
+            "reviewer-codex": self.cli(outerModel="gemini", binary="secret-binary", args=["secret-arg"],
+                                       env={"TOKEN": "secret-env"}, preflight={"command": ["secret-preflight"]}),
+        })
+        result = self.invoke("council-check", *role_ids)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        bindings = self.bindings()
+        self.assertEqual(json.loads(result.stdout), {
+            "ok": True, "roles": [resolve(bindings, role) for role in role_ids],
+            "preflightRequired": ["reviewer-codex"],
+        })
+        self.assertNotIn("secret", result.stdout)
+
+    def test_council_check_reports_provider_collisions_and_missing_roles(self):
+        self.write(self.default, {
+            "reviewer": "OpenAI/native-a", "reviewer-claude": "anthropic/native-b",
+            "reviewer-disabled": "google/native-c", "reviewer-codex": self.cli(),
+        })
+        self.write(self.project, {"reviewer-disabled": None})
+        cases = (
+            (("reviewer", "reviewer-claude", "reviewer-codex"), 1, ("provider openai duplicates member 1",)),
+            (("reviewer", "reviewer", "reviewer-claude"), 1, ("provider OpenAI duplicates member 1",)),
+            (("reviewer", "reviewer-absent", "reviewer-disabled"), 3,
+             ("role reviewer-absent is missing or disabled", "role reviewer-disabled is missing or disabled")),
+            (("reviewer", "reviewer-disabled", "reviewer-codex"), 1,
+             ("role reviewer-disabled is missing or disabled", "provider openai duplicates member 1")),
+            (("scout", "reviewer", "reviewer-claude"), 1, ("member 1: expected a reviewer",)),
+            (("reviewer", "arbitrary-private-value", "reviewer-claude"), 1, ("member 2: expected a reviewer",)),
+            (("reviewer", "reviewer-claude"), 2, ("usage:",)),
+            (("reviewer", "reviewer-claude", "reviewer-codex", "reviewer-extra"), 2, ("usage:",)),
+        )
+        for role_ids, code, diagnostics in cases:
+            with self.subTest(role_ids=role_ids):
+                result = self.invoke("council-check", *role_ids)
+                self.assertEqual((result.returncode, result.stdout), (code, ""), result.stderr)
+                for diagnostic in diagnostics:
+                    self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("arbitrary-private-value", result.stderr)
+
     def test_wrapper_locates_plugin_through_symlinks(self):
         intermediate = self.tmp / "middle"
         intermediate.symlink_to(os.path.relpath(SCRIPT, self.tmp))
@@ -343,6 +430,46 @@ class ResolveRolesTests(unittest.TestCase):
         self.assertTrue(resolve(bindings, "reviewer-safe")["readonly"])
         self.assertTrue(resolve(bindings, "reviewer-eq")["readonly"])
         self.assertTrue(resolve(bindings, "reviewer-preflight-literal")["readonly"])
+        self.assertFalse(resolve(bindings, "worker-write")["readonly"])
+
+    def test_readonly_reviewer_rejects_write_sandbox_config_overrides(self):
+        bad_configs = (
+            (self.cli(args=["-c", "sandbox_mode=workspace-write"]), ".args"),
+            (self.cli(args=["--config", 'sandbox_mode = "danger-full-access"']), ".args"),
+            (self.cli(args=["-c=sandbox_mode='workspace-write'"]), ".args"),
+            (self.cli(args=['-csandbox_mode="""workspace-write"""']), ".args"),
+            (self.cli(args=['--config="sandbox_mode" = "workspace-write" # comment']), ".args"),
+            (self.cli(args=[r'-c=sandbox_mode="workspace\u002dwrite"']), ".args"),
+            (self.cli(args=["-c"], nonGitArgs=["sandbox_mode=workspace-write"]), ".args"),
+            (self.cli(args=["--config"], stdinArg="sandbox_mode=danger-full-access"), ".args"),
+            (self.cli(nonGitArgs=["--config=sandbox_mode=workspace-write"]), ".nonGitArgs"),
+            (self.cli(promptInput="arg", promptPrefixArgs=["-csandbox_mode=workspace-write"]), ".promptPrefixArgs"),
+            (self.cli(preflight={"command": ["codex", "-c", "sandbox_mode=workspace-write"]}), ".preflight.command"),
+        )
+        for config, field in bad_configs:
+            with self.subTest(config=config):
+                self.write(self.user, {"reviewer-custom": config})
+                with self.assertRaises(ConfigError) as caught:
+                    self.bindings()
+                diagnostic = str(caught.exception)
+                self.assertIn(f"$.reviewer-custom{field}", diagnostic)
+                self.assertIn("write sandbox modes", diagnostic)
+                self.assertNotIn("workspace-write", diagnostic)
+                self.assertNotIn("danger-full-access", diagnostic)
+
+    def test_readonly_reviewer_accepts_readonly_config_overrides_and_literals(self):
+        self.write(self.user, {
+            "reviewer-readonly": self.cli(args=["exec", "-c", "sandbox_mode=read-only",
+                                               '--config=sandbox_mode="read-only"', "-csandbox_mode='read-only'",
+                                               "--config", 'some_other_key="danger-full-access"']),
+            "reviewer-literal": self.cli(args=["exec", "--"], nonGitArgs=["-c", "sandbox_mode=workspace-write"],
+                                         stdinArg="--config=sandbox_mode=danger-full-access",
+                                         preflight={"command": ["sh", "-c", "codex login status"]}),
+            "worker-write": self.cli(args=["exec", "--config=sandbox_mode=workspace-write"]),
+        })
+        bindings = self.bindings()
+        self.assertTrue(resolve(bindings, "reviewer-readonly")["readonly"])
+        self.assertTrue(resolve(bindings, "reviewer-literal")["readonly"])
         self.assertFalse(resolve(bindings, "worker-write")["readonly"])
 
     def test_load_accepts_optional_default_config_with_env_precedence(self):
