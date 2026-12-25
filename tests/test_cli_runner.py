@@ -1,36 +1,39 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+RESOLVER = ROOT / "scripts" / "resolve-roles.sh"
 PREFLIGHT = ROOT / "scripts" / "preflight-cli.sh"
 RUNNER = ROOT / "scripts" / "run-cli.sh"
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import run_cli
 MARKER = "--- AGY_FLEET_CLI_RESULT_JSON ---"
+WORKER = "worker-stub"
+REVIEWER = "reviewer-stub"
 
 
 class CliRunnerTest(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(PREFLIGHT.is_file(), "scripts/preflight-cli.sh is missing")
-        self.assertTrue(RUNNER.is_file(), "scripts/run-cli.sh is missing")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
         self.home = self.base / "home"
         self.bin = self.base / "bin"
-        self.user_dir = self.home / ".gemini" / "config" / "agy-fleet"
-        self.workdir = self.base / "workdir"
-        self.project_dir = self.workdir / ".agents" / "agy-fleet"
+        self.workdir = self.base / "workspace with spaces"
+        self.user_config = self.home / ".gemini" / "config" / "agy-fleet" / "roles.json"
+        self.project_config = self.workdir / ".agents" / "agy-fleet" / "roles.json"
         for directory in (self.home, self.bin, self.workdir):
-            directory.mkdir(parents=True)
-        for tool in ("sh", "bash", "cat", "dirname", "pwd", "printf", "readlink", "rm", "sleep", "touch", "git"):
+            directory.mkdir()
+        for tool in ("git", "readlink", "sh", "sleep"):
             resolved = shutil.which(tool)
             if resolved:
                 (self.bin / tool).symlink_to(resolved)
@@ -38,744 +41,376 @@ class CliRunnerTest(unittest.TestCase):
         self.env = {
             "PATH": str(self.bin),
             "HOME": str(self.home),
-            "CODEX_HOME": str(self.base / "codex_home"),
-            "AGY_FLEET_USER_CONFIG_DIR": str(self.user_dir),
-            "AGY_FLEET_PROJECT_CONFIG_DIR": str(self.project_dir),
-            "PYTHONDONTWRITEBYTECODE": "1",
+            "AGY_FLEET_USER_CONFIG_DIR": str(self.user_config.parent),
         }
-        self.write_user_config({"roles": {"worker": {"mode": "cli"}}})
+        self.configure(**{WORKER: self.cli(), REVIEWER: self.cli()})
 
-    def write(self, path, contents):
+    def cli(self, **fields):
+        return {"provider": "openai", "binary": "fleet-test-stub", "args": [], "outerModel": "gemini-4-hydrogen-low", **fields}
+
+    def write(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(contents, encoding="utf-8")
-        return path
+        path.write_text(text, encoding="utf-8")
 
-    def make_executable(self, path, script_body):
-        self.write(path, script_body)
+    def configure(self, **roles):
+        self.write(self.user_config, json.dumps(roles))
+
+    def stub(self, body, path=None):
+        path = self.bin / "fleet-test-stub" if path is None else path
+        self.write(path, "#!/bin/bash\n" + body)
         path.chmod(0o755)
         return path
 
-    def write_project_config(self, config):
-        return self.write(self.project_dir / "roles.json", json.dumps(config))
-
-    def write_user_config(self, config):
-        normalized = dict(config)
-        roles = dict(normalized.get("roles", {}))
-        worker = roles.get("worker")
-        if worker is None and "worker" not in roles:
-            roles["worker"] = {"mode": "cli"}
-        elif isinstance(worker, dict) and "mode" not in worker:
-            roles["worker"] = {**worker, "mode": "cli"}
-        if roles:
-            normalized["roles"] = roles
-        return self.write(self.user_dir / "roles.json", json.dumps(normalized))
-
-    def run_preflight(self, *args, env=None, cwd=None, executable=PREFLIGHT):
+    def invoke(self, wrapper, role=WORKER, *args, stdin="hello\n", env=None, cwd_value=None):
+        cwd_value = self.workdir if cwd_value is None else cwd_value
         return subprocess.run(
-            [str(executable), *map(str, args)],
-            cwd=self.workdir if cwd is None else cwd,
+            [str(wrapper), "--cwd", str(cwd_value), "--role", role, *map(str, args)],
+            cwd=self.base,
             env=self.env if env is None else env,
+            input=stdin,
             capture_output=True,
             text=True,
-            check=False,
+            timeout=12,
         )
 
-    def run_runner(self, *args, stdin_text="hello prompt\n", env=None, cwd=None, executable=RUNNER):
-        return subprocess.run(
-            [str(executable), *map(str, args)],
-            input=stdin_text,
-            cwd=self.workdir if cwd is None else cwd,
-            env=self.env if env is None else env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    def parse_runner_output(self, stdout):
-        parts = stdout.rsplit(f"{MARKER}\n", 1)
-        self.assertEqual(len(parts), 2, f"missing result marker in stdout: {stdout!r}")
+    def result(self, proc, status):
+        self.assertEqual(proc.returncode, status, (proc.stdout, proc.stderr))
+        parts = proc.stdout.rsplit(f"{MARKER}\n", 1)
+        self.assertEqual(len(parts), 2, proc.stdout)
         body, trailer = parts
-        json_lines = trailer.strip().splitlines()
-        self.assertEqual(len(json_lines), 1, f"expected single compact JSON line, got: {trailer!r}")
-        return body, json.loads(json_lines[0])
+        self.assertEqual(len(trailer.splitlines()), 1, trailer)
+        payload = json.loads(trailer)
+        self.assertEqual(set(payload), {
+            "role", "binary", "exitCode", "timedOut", "durationMs", "emptyOutput", "workdir", "provider",
+        })
+        return body, payload
 
-    def init_git_repo(self, path=None):
-        repo = self.workdir if path is None else path
-        git = shutil.which("git")
-        for cmd in (
-            [git, "-C", str(repo), "init"],
-            [git, "-C", str(repo), "config", "user.email", "test@example.com"],
-            [git, "-C", str(repo), "config", "user.name", "Test"],
+    def test_single_role_only_and_missing_disabled_native_errors(self):
+        self.stub("exit 98\n")
+        self.configure(**{WORKER: self.cli(), "reviewer": None, REVIEWER: self.cli()})
+        for wrapper in (PREFLIGHT, RUNNER):
+            for flag in ("--all", "--review", "--profile", "--allow-project-cli"):
+                with self.subTest(wrapper=wrapper.name, flag=flag):
+                    self.assertEqual(self.invoke(wrapper, WORKER, flag).returncode, 2)
+            self.assertEqual(self.invoke(wrapper, WORKER, "--role", REVIEWER).returncode, 2)
+            for role in ("reviewer", "reviewer-missing"):
+                proc = self.invoke(wrapper, role)
+                self.assertEqual(proc.returncode, 3, proc.stderr)
+                self.assertIn("missing or disabled", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+            native = self.invoke(wrapper, "worker")
+            self.assertEqual(native.returncode, 1, native.stderr)
+            self.assertIn("native", native.stderr)
+
+    def test_missing_binary_and_trusted_explicit_user_path(self):
+        for wrapper in (PREFLIGHT, RUNNER):
+            missing = self.invoke(wrapper)
+            self.assertEqual(missing.returncode, 127, missing.stderr)
+            self.assertIn("no executable binary found", missing.stderr)
+        tool = self.stub("printf 'custom tool\\n'\n", self.home / "custom tools" / "stub")
+        self.configure(**{WORKER: self.cli(binary="~/custom tools/stub")})
+        preflight = self.invoke(PREFLIGHT)
+        self.assertEqual(preflight.returncode, 0, preflight.stderr)
+        self.assertIn(str(tool), preflight.stdout)
+        body, payload = self.result(self.invoke(RUNNER), 0)
+        self.assertEqual(payload["binary"], str(tool))
+        self.assertEqual(body, "custom tool\n")
+
+    def test_plugin_root_placeholder_for_configured_tool(self):
+        tool = self.stub("printf 'plugin path resolved\\n'\n")
+        binary = "{pluginRoot}/" + os.path.relpath(tool, ROOT)
+        self.configure(**{WORKER: self.cli(binary=binary, preflight={
+            "command": [binary], "outputContains": "plugin path resolved",
+        })})
+        proc = self.invoke(PREFLIGHT)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        body, payload = self.result(self.invoke(RUNNER), 0)
+        self.assertEqual(body, "plugin path resolved\n")
+        self.assertEqual(Path(payload["binary"]).resolve(), tool)
+
+    def test_builtin_reviewer_uses_fake_codex_for_preflight_and_run(self):
+        self.stub("if [[ $1 == login && $2 == status ]]; then printf 'Logged in (fake)\\n'; "
+                  "elif [[ $1 == exec && \" $* \" == *' -s read-only '* ]]; then printf 'reviewed\\n'; "
+                  "else exit 90; fi\n", self.bin / "codex")
+        proc = self.invoke(PREFLIGHT, "reviewer-codex")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        body, payload = self.result(self.invoke(RUNNER, "reviewer-codex"), 0)
+        self.assertEqual(body, "reviewed\n")
+        self.assertEqual(payload["binary"], str(self.bin / "codex"))
+
+    def test_preflight_env_argv_and_failures(self):
+        tool = self.stub("printf '%s|%s|%s\\n' \"$VALUE\" \"$PWD\" \"$1\" >&2\nexit \"$STATUS\"\n")
+        literal = "; $(exit 91)"
+        command = ["{binary}", literal]
+        expected = f"preflight|{self.workdir}|{literal}"
+        for status, output_contains, error in (
+            ("0", expected, None), ("0", "missing substring", "did not contain"), ("9", expected, "exited 9"),
         ):
-            subprocess.run(cmd, check=True, capture_output=True)
-        return repo
+            with self.subTest(status=status, output_contains=output_contains):
+                self.configure(**{WORKER: self.cli(env={"VALUE": "role"}, preflight={
+                    "command": command, "env": {"VALUE": "preflight", "STATUS": status}, "outputContains": output_contains,
+                })})
+                proc = self.invoke(PREFLIGHT, env=dict(self.env, VALUE="outer"))
+                if error is None:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(str(tool), proc.stdout)
+                else:
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn(error, proc.stderr)
+                    self.assertIn(expected, proc.stderr)
 
-    def commit_file(self, relpath, content, repo=None):
-        target_repo = self.workdir if repo is None else repo
-        file_path = target_repo / relpath
-        self.write(file_path, content)
-        git = shutil.which("git")
-        subprocess.run([git, "-C", str(target_repo), "add", "--", relpath], check=True, capture_output=True)
-        subprocess.run([git, "-C", str(target_repo), "commit", "-m", f"add {relpath}"], check=True, capture_output=True)
-        head = subprocess.run([git, "-C", str(target_repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
-        return head.stdout.strip()
-
-    def test_preflight_binary_lookup_fallback_and_missing_127(self):
-        # Missing on PATH and fallback -> 127
-        result = self.run_preflight("--role", "worker")
-        self.assertEqual(result.returncode, 127, (result.stdout, result.stderr))
-        self.assertIn("no executable binary found", result.stderr)
-
-        # Fallback binary under ~/.local/bin/codex works
-        fallback = self.make_executable(
-            self.home / ".local" / "bin" / "codex",
-            "#!/bin/bash\nprintf 'Logged in via fallback\\n'\n",
-        )
-        ok = self.run_preflight("--role", "worker")
-        self.assertEqual(ok.returncode, 0, (ok.stdout, ok.stderr))
-        self.assertIn(str(fallback), ok.stdout)
-
-        # PATH binary takes priority over fallback
-        primary = self.make_executable(
-            self.bin / "codex",
-            "#!/bin/bash\nprintf 'Logged in via primary\\n'\n",
-        )
-        ok_primary = self.run_preflight("--role", "worker")
-        self.assertEqual(ok_primary.returncode, 0, (ok_primary.stdout, ok_primary.stderr))
-        self.assertIn(str(primary), ok_primary.stdout)
-
-    def test_preflight_output_contains_failure_and_env_precedence(self):
-        self.make_executable(
-            self.bin / "mycli",
-            "#!/bin/bash\n"
-            "printf 'OUT_TOKEN=%s CLI_ENV=%s\\n' \"$TOKEN\" \"$CLI_ONLY\"\n"
-            "exit \"${PREFLIGHT_EXIT:-0}\"\n",
-        )
-        self.write_user_config({
-            "roles": {
-                "custom-cli": {
-                    "readonly": True,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "cli",
-                    "cli": {
-                        "provider": "custom",
-                        "binary": "mycli",
-                        "promptInput": "arg",
-                        "outerModel": "gemini-4-hydrogen-low",
-                        "env": {"TOKEN": "from-cli", "CLI_ONLY": "yes"},
-                        "preflight": {
-                            "command": ["{binary}"],
-                            "outputContains": "OUT_TOKEN=from-preflight",
-                            "env": {"TOKEN": "from-preflight"},
-                        },
-                    },
-                },
-            },
+    def test_runner_args_stdin_and_git_detection(self):
+        stub = self.bin / "fleet-test-stub"
+        self.write(stub, "#!/usr/bin/env python3\n"
+                         "import json, os, sys\n"
+                         "print(json.dumps([sys.argv[1:], sys.stdin.read(), os.getcwd(), os.environ['VALUE']]))\n")
+        stub.chmod(0o755)
+        common = dict(args=["--root", "{pluginRoot}", "--cwd", "{workdir}"], nonGitArgs=["--no-git"], env={"VALUE": "role"})
+        self.configure(**{
+            WORKER: self.cli(**common, stdinArg="-", extraDirArgs=["--add-dir", "{dir}"]),
+            "worker-arg": self.cli(**common, promptInput="arg", promptPrefixArgs=["-p"]),
         })
-        ok = self.run_preflight("--role", "custom-cli")
-        self.assertEqual(ok.returncode, 0, (ok.stdout, ok.stderr))
+        prompt = "show $PWD; $(exit 91)\n"
+        extra = self.base / "path with spaces"
+        fixed_args = ["--root", str(ROOT), "--cwd", str(self.workdir)]
+        body, payload = self.result(self.invoke(RUNNER, WORKER, "--add-dir", extra, stdin=prompt), 0)
+        self.assertEqual(json.loads(body), [fixed_args + ["--no-git", "--add-dir", str(extra), "-"], prompt, str(self.workdir), "role"])
+        self.assertEqual(payload["provider"], "openai")
+        self.assertEqual(payload["workdir"], str(self.workdir))
+        self.assertEqual(self.invoke(RUNNER, "worker-arg", "--add-dir", extra).returncode, 2)
+        self.assertEqual(self.invoke(RUNNER, "worker-arg", stdin="  \n").returncode, 2)
+        self.assertEqual(self.invoke(RUNNER, "worker-arg", "--timeout", 0).returncode, 2)
+        subprocess.run([str(self.bin / "git"), "init", str(self.workdir)], env=self.env, check=True, capture_output=True)
+        body, _ = self.result(self.invoke(RUNNER, "worker-arg", stdin=prompt), 0)
+        self.assertEqual(json.loads(body), [fixed_args + ["-p", prompt], "", str(self.workdir), "role"])
 
-        # outputContains mismatch -> 1 with full output
-        self.write_user_config({
-            "roles": {
-                "custom-cli": {
-                    "readonly": True,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "cli",
-                    "cli": {
-                        "provider": "custom",
-                        "binary": "mycli",
-                        "promptInput": "arg",
-                        "outerModel": "gemini-4-hydrogen-low",
-                        "preflight": {
-                            "command": ["{binary}"],
-                            "outputContains": "MISSING_MARKER",
-                            "env": {"TOKEN": "mismatch", "CLI_ONLY": "no"},
-                        },
-                    },
-                },
-            },
-        })
-        mismatch = self.run_preflight("--role", "custom-cli")
-        self.assertEqual(mismatch.returncode, 1)
-        self.assertIn("OUT_TOKEN=mismatch CLI_ENV=no", mismatch.stderr)
+    def test_exit_codes_empty_review_and_no_alternate_cli(self):
+        alternate = self.stub("printf 'unexpected retry\\n'\n", self.bin / "alternate")
+        self.configure(**{WORKER: self.cli(), REVIEWER: self.cli(), "reviewer-other": self.cli(binary=str(alternate))})
+        self.stub("printf '   \\n'; printf 'stderr is not an audit\\n' >&2\n")
+        _, worker = self.result(self.invoke(RUNNER), 0)
+        self.assertTrue(worker["emptyOutput"])
+        _, review = self.result(self.invoke(RUNNER, REVIEWER), 5)
+        self.assertTrue(review["emptyOutput"])
+        self.assertEqual(review["exitCode"], 0)
+        self.stub("printf 'changed\\n' > created.txt; printf 'partial\\n'; exit 9\n")
+        body, failed = self.result(self.invoke(RUNNER, REVIEWER), 1)
+        self.assertEqual(failed["exitCode"], 9)
+        self.assertEqual(body, "partial\n")
+        self.assertEqual((self.workdir / "created.txt").read_text(), "changed\n")
 
-        # Non-zero exit -> 1 with full output
-        fail_exit = self.run_preflight("--role", "custom-cli", env=dict(self.env, PREFLIGHT_EXIT="7"))
-        self.assertEqual(fail_exit.returncode, 1)
-        self.assertIn("exited 7", fail_exit.stderr)
-        self.assertIn("OUT_TOKEN=mismatch", fail_exit.stderr)
-
-    def test_preflight_targets_all_review_and_native_skip(self):
-        # Native-only review skips cleanly with 0 even without codex binary
-        native_review = self.run_preflight("--review", "default")
-        self.assertEqual(native_review.returncode, 0, native_review.stderr)
-        self.assertIn("skipping", native_review.stdout.lower())
-
-        # --all with all CLI roles switched to native skips cleanly
-        self.write_project_config({
-            "roles": {
-                "worker": {"mode": "native"},
-                "reviewer-codex": {"mode": "native", "native": {"provider": "test", "model": "m"}},
-            },
-        })
-        all_native = self.run_preflight("--all")
-        self.assertEqual(all_native.returncode, 0, all_native.stderr)
-
-        # Missing role / review -> 3; native role explicitly -> 1
-        self.assertEqual(self.run_preflight("--role", "missing").returncode, 3)
-        self.assertEqual(self.run_preflight("--review", "missing").returncode, 3)
-        self.assertEqual(self.run_preflight("--role", "scout").returncode, 1)
-
-        # --review council checks reviewer-codex
-        self.project_dir.joinpath("roles.json").unlink()
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf 'Logged in\\n'\n")
-        council = self.run_preflight("--review", "council")
-        self.assertEqual(council.returncode, 0, council.stderr)
-        self.assertIn("reviewer-codex", council.stdout)
-
-    def test_run_profiles_default_and_fallback(self):
-        stub = (
-            "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
-            "print(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read(), "
-            "'env': [os.getenv('BASE_TOKEN'), os.getenv('TOKEN')]}))\n"
-        )
-        primary = self.make_executable(self.bin / "primary", stub)
-        secondary = self.make_executable(self.bin / "secondary", stub)
-        cli = {
-            "binary": str(primary), "provider": "base-provider", "args": ["base"],
-            "env": {"BASE_TOKEN": "present", "TOKEN": "base"},
-            "fallback": {"args": ["backup"], "env": {"TOKEN": "backup"}},
-        }
-        options = ("--role", "worker", "--cwd", self.workdir)
-        stdin_args = ["--skip-git-repo-check", "-"]
-        for requested, override, effective, path, provider, argv, stdin, env in [
-            ("default", cli, "default", primary, "base-provider", ["base", *stdin_args], "task", ["present", "base"]),
-            ("fallback", cli, "fallback", primary, "base-provider",
-             ["backup", *stdin_args], "task", ["present", "backup"]),
-            ("fallback", dict(cli, fallback={
-                "binary": str(secondary), "provider": "backup-provider", "promptInput": "arg",
-                "promptPrefixArgs": ["-p"], "env": {"TOKEN": "cross-tool"},
-            }), "fallback", secondary, "backup-provider", ["-p", "task"], "", [None, "cross-tool"]),
-        ]:
-            with self.subTest(requested=requested, effective=effective, path=path):
-                self.write_user_config({"roles": {"worker": {"cli": override}}})
-                result = self.run_runner(*options, "--profile", requested, stdin_text="task")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                body, payload = self.parse_runner_output(result.stdout)
-                self.assertEqual(json.loads(body), {"argv": argv, "stdin": stdin, "env": env})
-                self.assertEqual(payload["binary"], str(path))
-                self.assertEqual((payload["profile"], payload["effectiveProfile"], payload["provider"]),
-                                 (requested, effective, provider))
-
-        self.write_user_config({"roles": {"worker": {"cli": dict(cli, fallback=None)}}})
-        for profile, message in [
-            ("fallback", "does not configure cli.fallback"),
-            ("rework", "invalid choice"),
-            ("all", "invalid choice"),
-        ]:
-            with self.subTest(profile=profile):
-                # Keep stdin open: rejection must happen before consuming the prompt.
-                with subprocess.Popen(
-                    [str(RUNNER), *map(str, options), "--profile", profile],
-                    cwd=self.workdir, env=self.env, stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                ) as proc:
-                    try:
-                        self.assertEqual(proc.wait(timeout=5), 2)
-                        self.assertEqual(proc.stdout.read(), "")
-                        self.assertIn(message, proc.stderr.read())
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-
-    def test_run_never_auto_falls_back_on_failure_or_partial_edits(self):
-        fallback_calls = self.base / "fallback-calls"
-        fallback = self.make_executable(self.bin / "backup", (
-            f"#!/bin/bash\nprintf 'called\\n' >> {shlex.quote(str(fallback_calls))}\n"
-        ))
-        primary = self.make_executable(self.bin / "primary", (
-            "#!/bin/bash\n"
-            "case \"$ACTION\" in\n"
-            "  timeout) exec sleep 20 ;;\n"
-            "  partial) printf 'partial' > partial.txt ;;\n"
-            "esac\n"
-            "exit 1\n"
-        ))
-        self.write_user_config({"roles": {"worker": {"cli": {
-            "binary": str(primary), "args": [], "timeoutSeconds": 1,
-            "fallback": {"binary": str(fallback)},
-        }}}})
-        for action, status in [("fail", 1), ("timeout", 124), ("partial", 1)]:
-            with self.subTest(action=action):
-                result = self.run_runner("--role", "worker", "--cwd", self.workdir, env=dict(self.env, ACTION=action))
-                self.assertEqual(result.returncode, status, result.stderr)
-                _, payload = self.parse_runner_output(result.stdout)
-                self.assertEqual(payload["exitCode"], status)
-                for removed_key in ("changedFiles", "outOfScopeFiles", "readonlyViolation"):
-                    self.assertNotIn(removed_key, payload)
-                self.assertEqual((payload["profile"], payload["effectiveProfile"], payload["provider"]),
-                                 ("default", "default", "openai"))
-                self.assertFalse(fallback_calls.exists())
-        self.assertTrue((self.workdir / "partial.txt").is_file())
-
-    def test_preflight_profiles_default_fallback_and_all(self):
-        calls = self.base / "preflight-calls"
-        stub = (
-            "#!/bin/bash\n"
-            "value=\"${0##*/}:$1:$TOKEN\"\n"
-            f"printf '%s\\n' \"$value\" >> {shlex.quote(str(calls))}\n"
-            "printf '%s\\n' \"$value\"\n"
-        )
-        self.make_executable(self.bin / "primary", stub)
-        fallback = {"binary": "backup", "env": {"TOKEN": "fallback-cli"}, "preflight": {
-            "command": ["{binary}", "fallback"], "env": {"TOKEN": "fallback-pf"},
-            "outputContains": "backup:fallback:fallback-pf",
-        }}
-        self.write_user_config({"roles": {"reviewer-codex": {"cli": {
-            "binary": "primary", "env": {"TOKEN": "base"},
-            "preflight": {"command": ["{binary}", "default"], "outputContains": "primary:default:base"},
-            "fallback": fallback,
-        }}}})
-        role = ("--role", "reviewer-codex")
-        missing = self.run_preflight(*role, "--profile", "fallback")
-        self.assertEqual(missing.returncode, 127, missing.stderr)
-        self.assertIn("backup", missing.stderr)
-        default_result = self.run_preflight(*role, "--profile", "default")
-        self.assertEqual(default_result.returncode, 0, default_result.stderr)
-        self.assertEqual(calls.read_text().splitlines()[-1], "primary:default:base")
-        unconfigured = self.run_preflight("--role", "worker", "--profile", "fallback")
-        self.assertEqual(unconfigured.returncode, 2, unconfigured.stderr)
-        self.assertIn("does not configure cli.fallback", unconfigured.stderr)
-        rejected_rework = self.run_preflight("--role", "worker", "--profile", "rework")
-        self.assertEqual(rejected_rework.returncode, 2, rejected_rework.stderr)
-        self.assertIn("invalid choice", rejected_rework.stderr)
-        native = self.run_preflight("--role", "scout", "--profile", "fallback")
-        self.assertEqual(native.returncode, 1, native.stderr)
-        self.assertIn("'native' mode", native.stderr)
-
-        self.make_executable(self.bin / "backup", stub)
-        for target in (role, ("--review", "council"), ("--all",)):
-            with self.subTest(target=target):
-                calls.unlink(missing_ok=True)
-                result = self.run_preflight(*target, "--profile", "fallback")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls.read_text().splitlines(), ["backup:fallback:fallback-pf"])
-        calls.unlink()
-        result = self.run_preflight(*role, "--profile", "all")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls.read_text().splitlines(), [
-            "primary:default:base", "backup:fallback:fallback-pf",
-        ])
-
-        self.user_dir.joinpath("roles.json").unlink()
-        calls.unlink()
-        for target in (("--review", "council"), ("--review", "default"), ("--all",)):
-            with self.subTest(target=target):
-                result = self.run_preflight(*target, "--profile", "fallback")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("skipping", result.stdout.lower())
-                self.assertFalse(calls.exists())
-
-    def test_run_stdin_vs_arg_non_git_and_extra_dir_args(self):
-        argv_log = self.base / "argv.json"
-        self.make_executable(
-            self.bin / "stubcli",
-            "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
-            "stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ''\n"
-            "with open(os.environ['ARGV_LOG'], 'w') as f:\n"
-            "    json.dump({'argv': sys.argv[1:], 'stdin': stdin_data, 'env': os.environ.get('CUSTOM_VAR')}, f)\n"
-            "print('stub ok')\n",
-        )
-        self.write_user_config({
-            "roles": {
-                "stdin-role": {
-                    "readonly": False,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "cli",
-                    "cli": {
-                        "provider": "openai",
-                        "binary": "stubcli",
-                        "args": ["--cwd", "{workdir}"],
-                        "nonGitArgs": ["--no-git"],
-                        "extraDirArgs": ["--add-dir", "{dir}"],
-                        "promptInput": "stdin",
-                        "stdinArg": "-",
-                        "env": {"CUSTOM_VAR": "hello"},
-                        "outerModel": "gemini-4-hydrogen-low",
-                    },
-                },
-                "arg-role": {
-                    "readonly": False,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "cli",
-                    "cli": {
-                        "provider": "anthropic",
-                        "binary": "stubcli",
-                        "args": ["--cwd", "{workdir}"],
-                        "nonGitArgs": ["--no-git"],
-                        "promptInput": "arg",
-                        "promptPrefixArgs": ["-p"],
-                        "outerModel": "gemini-4-hydrogen-low",
-                    },
-                },
-            },
-        })
-        extra = self.base / "extra_dir"
-        extra.mkdir()
-        env = dict(self.env, ARGV_LOG=str(argv_log))
-
-        # Non-Git directory: stdin mode appends --no-git, --add-dir, -
-        res1 = self.run_runner(
-            "--role", "stdin-role", "--cwd", self.workdir, "--add-dir", extra,
-            stdin_text="build feature\n", env=env,
-        )
-        self.assertEqual(res1.returncode, 0, res1.stderr)
-        _, payload1 = self.parse_runner_output(res1.stdout)
-        self.assertEqual(payload1["exitCode"], 0)
-        recorded1 = json.loads(argv_log.read_text())
-        self.assertEqual(
-            recorded1["argv"],
-            ["--cwd", str(self.workdir), "--no-git", "--add-dir", str(extra), "-"],
-        )
-        self.assertEqual(recorded1["stdin"], "build feature\n")
-        self.assertEqual(recorded1["env"], "hello")
-
-        # --add-dir on role without extraDirArgs -> exit 2
-        bad_add_dir = self.run_runner(
-            "--role", "arg-role", "--cwd", self.workdir, "--add-dir", extra,
-            stdin_text="task", env=env,
-        )
-        self.assertEqual(bad_add_dir.returncode, 2)
-
-        # Empty stdin prompt -> exit 2
-        empty_prompt = self.run_runner("--role", "arg-role", "--cwd", self.workdir, stdin_text="   \n", env=env)
-        self.assertEqual(empty_prompt.returncode, 2)
-
-        # Git directory: arg mode omits --no-git, passes -p <prompt> with empty stdin
-        self.init_git_repo()
-        self.commit_file("tracked.txt", "init\n")
-        res2 = self.run_runner("--role", "arg-role", "--cwd", self.workdir, stdin_text="analyze repo", env=env)
-        self.assertEqual(res2.returncode, 0, res2.stderr)
-        recorded2 = json.loads(argv_log.read_text())
-        self.assertEqual(recorded2["argv"], ["--cwd", str(self.workdir), "-p", "analyze repo"])
-        self.assertEqual(recorded2["stdin"], "")
-
-    def test_readonly_empty_output_exit_5_and_no_snapshot_fields(self):
-        self.init_git_repo()
-        self.write(self.workdir / ".gitignore", ".agents/\n")
-        self.commit_file(".gitignore", ".agents/\n")
-        self.commit_file("keep.txt", "original\n")
-
-        # Readonly + exit 0 + non-empty output -> exit 0 without snapshot fields
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf 'review done\\n'\n")
-        ok = self.run_runner("--role", "reviewer-codex", "--cwd", self.workdir)
-        self.assertEqual(ok.returncode, 0, (ok.stdout, ok.stderr))
-        _, ok_payload = self.parse_runner_output(ok.stdout)
-        self.assertFalse(ok_payload["emptyOutput"])
-        for removed_key in ("readonlyViolation", "changedFiles", "outOfScopeFiles"):
-            self.assertNotIn(removed_key, ok_payload)
-
-        # Readonly + exit 0 + empty output -> exit 5
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf '   \\n'\n")
-        empty = self.run_runner("--role", "reviewer-codex", "--cwd", self.workdir)
-        self.assertEqual(empty.returncode, 5, (empty.stdout, empty.stderr))
-        _, empty_payload = self.parse_runner_output(empty.stdout)
-        self.assertTrue(empty_payload["emptyOutput"])
-        for removed_key in ("readonlyViolation", "changedFiles", "outOfScopeFiles"):
-            self.assertNotIn(removed_key, empty_payload)
-
-        # Readonly + non-zero exit + empty output -> exit 1 (real exitCode in JSON)
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nexit 9\n")
-        nonzero = self.run_runner("--role", "reviewer-codex", "--cwd", self.workdir)
-        self.assertEqual(nonzero.returncode, 1, (nonzero.stdout, nonzero.stderr))
-        _, nz_payload = self.parse_runner_output(nonzero.stdout)
-        self.assertEqual(nz_payload["exitCode"], 9)
-        self.assertTrue(nz_payload["emptyOutput"])
-
-    def test_no_snapshot_scan_or_sha1_on_unignored_build_artifacts(self):
-        import io
-        from unittest import mock
-
-        artifact = self.write(self.workdir / "target" / "debug" / "deps" / "huge.rcgu.o", "compiled-object-bytes\n")
-        artifact.chmod(0)
-        self.addCleanup(artifact.chmod, 0o600)
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf 'review ok\\n'\n")
-
-        prev_dont_write = sys.dont_write_bytecode
-        sys.dont_write_bytecode = True
-        lib_dir = str(ROOT / "scripts" / "lib")
-        added_path = lib_dir not in sys.path
-        if added_path:
-            sys.path.insert(0, lib_dir)
-        try:
-            import run_cli
-        finally:
-            if added_path:
-                sys.path.remove(lib_dir)
-            sys.dont_write_bytecode = prev_dont_write
-
-        def assert_no_scan_or_sha1():
-            stdout_buf = io.StringIO()
-            stderr_buf = io.StringIO()
-            stdin_buf = io.StringIO("review this repo\n")
-            with mock.patch.dict(os.environ, self.env, clear=True), \
-                 mock.patch.object(sys, "stdin", stdin_buf), \
-                 mock.patch.object(sys, "stdout", stdout_buf), \
-                 mock.patch.object(sys, "stderr", stderr_buf), \
-                 mock.patch.object(os, "walk", side_effect=AssertionError("os.walk must not be called")):
-                exit_code = run_cli.run_cli_command(["--role", "reviewer-codex", "--cwd", str(self.workdir)])
-            self.assertEqual(exit_code, 0, stderr_buf.getvalue())
-            _, mocked_payload = self.parse_runner_output(stdout_buf.getvalue())
-            for removed_key in ("readonlyViolation", "changedFiles", "outOfScopeFiles"):
-                self.assertNotIn(removed_key, mocked_payload)
-
-        # 1. Non-Git workspace containing unreadable target/debug/deps/huge.rcgu.o
-        non_git_res = self.run_runner("--role", "reviewer-codex", "--cwd", self.workdir)
-        self.assertEqual(non_git_res.returncode, 0, (non_git_res.stdout, non_git_res.stderr))
-        _, non_git_payload = self.parse_runner_output(non_git_res.stdout)
-        for removed_key in ("readonlyViolation", "changedFiles", "outOfScopeFiles"):
-            self.assertNotIn(removed_key, non_git_payload)
-        assert_no_scan_or_sha1()
-
-        # 2. Unignored Git workspace containing target/debug/deps/huge.rcgu.o
-        self.init_git_repo()
-        git_res = self.run_runner("--role", "reviewer-codex", "--cwd", self.workdir)
-        self.assertEqual(git_res.returncode, 0, (git_res.stdout, git_res.stderr))
-        _, git_payload = self.parse_runner_output(git_res.stdout)
-        for removed_key in ("readonlyViolation", "changedFiles", "outOfScopeFiles"):
-            self.assertNotIn(removed_key, git_payload)
-        assert_no_scan_or_sha1()
-
-    def test_timeout_kills_process_group_without_orphans(self):
-        pid_file = self.base / "grandchild.pid"
-        self.make_executable(
-            self.bin / "codex",
-            "#!/bin/bash\n"
-            "sleep 30 &\n"
-            f"printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}\n"
-            "sleep 30\n",
-        )
-        res = self.run_runner("--role", "worker", "--cwd", self.workdir, "--timeout", "1")
-        self.assertEqual(res.returncode, 124, (res.stdout, res.stderr))
-        _, payload = self.parse_runner_output(res.stdout)
-        self.assertTrue(payload["timedOut"])
-        self.assertTrue(pid_file.is_file())
-        grandchild_pid = int(pid_file.read_text().strip())
-        # Wait briefly for kernel process reaping
-        deadline = time.monotonic() + 2.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(grandchild_pid, 0)
-                time.sleep(0.05)
-            except ProcessLookupError:
-                alive = False
-                break
-        self.assertFalse(alive, f"orphan grandchild process {grandchild_pid} still alive")
-
-    def test_large_output_truncation_preserves_head_tail_and_json_trailer(self):
-        self.make_executable(
-            self.bin / "codex",
-            "#!/usr/bin/env python3\n"
-            "print('HEAD_MARKER_' + 'A' * 2000 + '_TAIL_MARKER')\n",
-        )
-        res = self.run_runner("--role", "worker", "--cwd", self.workdir, "--max-output-bytes", "300")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        body, payload = self.parse_runner_output(res.stdout)
-        self.assertIn("HEAD_MARKER_", body)
-        self.assertIn("_TAIL_MARKER", body)
+    def test_large_output_truncated_with_json_trailer(self):
+        self.stub("printf 'HEAD'; printf '%02000d' 1; printf 'TAIL'\n")
+        body, payload = self.result(self.invoke(RUNNER, WORKER, "--max-output-bytes", 300), 0)
+        self.assertTrue(body.startswith("HEAD"))
+        self.assertTrue(body.endswith("TAIL\n"))
         self.assertIn("truncated", body)
-        self.assertLessEqual(len(body.encode("utf-8")), 310)
-        self.assertEqual(payload["role"], "worker")
+        self.assertLessEqual(len(body.encode("utf-8")), 301)
         self.assertFalse(payload["emptyOutput"])
 
-    def test_wrapper_symlinks_and_missing_python3(self):
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf 'Logged in\\n'\n")
-        for script in (PREFLIGHT, RUNNER):
-            link = self.home / f"link-{script.name}"
-            link.symlink_to(script)
-            if script == PREFLIGHT:
-                res = self.run_preflight("--role", "worker", executable=link)
-            else:
-                res = self.run_runner("--role", "worker", "--cwd", self.workdir, executable=link)
-            self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
-            no_py = subprocess.run(
-                ["/bin/bash", str(script), "--help"],
-                cwd=self.workdir,
-                env=dict(self.env, PATH=str(self.base)),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(no_py.returncode, 127)
-            self.assertIn("python3", no_py.stderr)
+    def test_project_cannot_configure_or_replace_cli_even_with_old_env(self):
+        self.stub("printf 'should not run\\n'\n")
+        for roles in ({"worker-new": self.cli()}, {WORKER: "google/gemini-helium-high"}, {WORKER: None}):
+            self.write(self.project_config, json.dumps(roles))
+            for wrapper in (PREFLIGHT, RUNNER):
+                with self.subTest(roles=roles, wrapper=wrapper.name):
+                    proc = self.invoke(wrapper, next(iter(roles)), env=dict(self.env, AGY_FLEET_ALLOW_PROJECT_CLI="1"))
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn(str(self.project_config), proc.stderr)
 
-    def test_non_git_normal_write(self):
-        self.write(self.workdir / "data.txt", "v1\n")
-        self.make_executable(
-            self.bin / "codex",
-            "#!/bin/bash\nprintf 'ok\\n' > created.txt\nprintf 'done\\n'\n",
-        )
-        rw = self.run_runner("--role", "worker", "--cwd", self.workdir)
-        self.assertEqual(rw.returncode, 0, rw.stderr)
-        _, rw_payload = self.parse_runner_output(rw.stdout)
-        self.assertEqual(rw_payload["exitCode"], 0)
-        self.assertTrue((self.workdir / "created.txt").is_file())
+    def test_relative_path_entries_never_supply_executables(self):
+        for directory in (self.base, self.workdir):
+            for name in ("python3", "fleet-test-stub", "probe"):
+                self.stub("printf 'relative PATH tool ran\\n'; exit 97\n", directory / "relbin" / name)
+                self.stub("printf 'current-directory tool ran\\n'; exit 96\n", directory / name)
+        env = dict(self.env, PATH=f":.:relbin:{self.bin}")
+        for wrapper in (PREFLIGHT, RUNNER):
+            blocked = self.invoke(wrapper, env=env)
+            self.assertEqual(blocked.returncode, 127, (blocked.stdout, blocked.stderr))
+            self.assertIn("no executable binary found", blocked.stderr)
 
-    def test_wrappers_do_not_create_pycache_without_env_override(self):
-        pycache = ROOT / "scripts" / "lib" / "__pycache__"
-        if pycache.exists():
-            shutil.rmtree(pycache)
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf 'Logged in\\n'\n")
-        clean_env = dict(self.env)
-        clean_env.pop("PYTHONDONTWRITEBYTECODE", None)
+        self.stub("printf 'trusted primary\\n'\n")
+        for name in ("probe", "./probe", "relbin/probe"):
+            self.configure(**{WORKER: self.cli(preflight={"command": [name], "env": {"PATH": f":.:relbin:{self.bin}"}})})
+            blocked = self.invoke(PREFLIGHT, env=env)
+            self.assertEqual(blocked.returncode, 1, blocked.stderr)
+            self.assertIn("failed to start", blocked.stderr)
+        self.stub("printf 'trusted preflight\\n'\n", self.bin / "probe")
+        self.configure(**{WORKER: self.cli(preflight={"command": ["probe"], "outputContains": "trusted preflight", "env": {"PATH": f"relbin:{self.bin}"}})})
+        ok = self.invoke(PREFLIGHT, env=env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
 
-        r_resolve = subprocess.run(
-            [str(ROOT / "scripts" / "resolve-roles.sh"), "validate"],
-            cwd=self.workdir, env=clean_env, capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r_resolve.returncode, 0, r_resolve.stderr)
-        r_pre = self.run_preflight("--role", "reviewer-codex", env=clean_env)
-        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
-        r_run = self.run_runner("--role", "reviewer-codex", "--cwd", self.workdir, env=clean_env)
-        self.assertEqual(r_run.returncode, 0, r_run.stderr)
-        self.assertFalse(pycache.exists(), f"unexpected bytecode cache created at {pycache}")
+        # Sanitize the CLI environment too, so tools called by the trusted CLI use absolute PATH entries.
+        self.stub("probe\n")
+        self.configure(**{WORKER: self.cli(env={"PATH": f":.:relbin:{self.bin}"})})
+        body, _ = self.result(self.invoke(RUNNER, env=env), 0)
+        self.assertEqual(body, "trusted preflight\n")
 
-    def test_project_cli_boundary_in_preflight_and_runner(self):
-        self.make_executable(self.bin / "codex", "#!/bin/bash\nprintf 'Logged in\\n'\n")
-        for profile, overrides in [
-            ("default", {"args": ["--project"]}),
-            ("fallback", {"fallback": {"args": ["--project"]}}),
-            ("default", {"fallback": None}),
-        ]:
-            self.write_project_config({"roles": {"worker": {"cli": overrides}}})
-            for command in (self.run_preflight, self.run_runner):
-                with self.subTest(overrides=overrides, command=command.__name__):
-                    args = ("--role", "worker", "--cwd", self.workdir, "--profile", profile)
-                    denied = command(*args)
-                    self.assertEqual(denied.returncode, 1, denied.stderr)
-                    self.assertIn("without --allow-project-cli", denied.stderr)
-                    allowed = command(*args, "--allow-project-cli")
-                    self.assertEqual(allowed.returncode, 0, allowed.stderr)
+    def test_empty_cwd_is_rejected_before_cli_execution(self):
+        self.stub("printf 'called\\n' > invoked.txt\n")
+        self.configure(**{WORKER: self.cli(preflight={"command": ["{binary}"]})})
+        for wrapper in (PREFLIGHT, RUNNER):
+            with self.subTest(wrapper=wrapper.name):
+                proc = self.invoke(wrapper, cwd_value="")
+                self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+                self.assertIn("--cwd must not be empty", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertFalse((self.base / "invoked.txt").exists())
+                self.assertFalse((self.workdir / "invoked.txt").exists())
 
-    def test_resolve_binary_returns_absolute_path_across_cwd_change(self):
-        relbin = self.base / "relbin"
-        relbin.mkdir()
-        stub = self.make_executable(relbin / "codex", "#!/bin/bash\nprintf 'Logged in\\n'\n")
-        env = dict(self.env, PATH=f"relbin:{self.bin}")
-        # Caller cwd is self.base (so PATH "relbin" resolves relative to self.base),
-        # while --cwd is self.workdir (a different directory where "relbin" does not exist).
-        res = self.run_runner("--role", "worker", "--cwd", self.workdir, cwd=self.base, env=env)
-        self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
-        _, payload = self.parse_runner_output(res.stdout)
-        self.assertEqual(payload["binary"], str(stub))
-        self.assertTrue(os.path.isabs(payload["binary"]))
+    def test_isolated_python_loads_local_resolver(self):
+        self.stub("printf 'isolated ok\\n'\n")
+        for subcommand in ("preflight", "run"):
+            with self.subTest(subcommand=subcommand):
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(ROOT / "scripts" / "lib" / "run_cli.py"),
+                     subcommand, "--cwd", str(self.workdir), "--role", WORKER],
+                    cwd=self.base, env=self.env, input="task\n", capture_output=True, text=True, timeout=12,
+                )
+                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                self.assertIn("Preflight OK:" if subcommand == "preflight" else MARKER, proc.stdout)
 
-    def test_preflight_sigterm_kills_process_group_and_returns_143(self):
-        pid_file = self.base / "pre_grandchild.pid"
-        ready_file = self.base / "pre_ready"
-        self.make_executable(
-            self.bin / "codex",
-            "#!/bin/bash\n"
-            "sleep 30 &\n"
-            f"printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}\n"
-            f"touch {shlex.quote(str(ready_file))}\n"
-            "sleep 30\n",
-        )
-        proc = subprocess.Popen(
-            [str(PREFLIGHT), "--role", "worker", "--cwd", str(self.workdir)],
-            cwd=self.workdir,
-            env=self.env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        deadline = time.monotonic() + 5.0
-        while not ready_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(ready_file.exists(), "preflight stub did not start in time")
-        proc.terminate()
-        stdout, stderr = proc.communicate(timeout=8.0)
-        self.assertEqual(proc.returncode, 143, (stdout, stderr))
+    def test_wrapper_symlinks_and_missing_python(self):
+        self.stub("printf 'ok\\n'\n")
+        for wrapper in (PREFLIGHT, RUNNER):
+            link = self.home / wrapper.name
+            link.symlink_to(os.path.relpath(wrapper, self.home))
+            proc = self.invoke(link, env=dict(self.env, PYTHONSAFEPATH="1"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = self.invoke(wrapper, env=dict(self.env, PATH=str(self.workdir)))
+            self.assertEqual(proc.returncode, 127, proc.stderr)
+            self.assertIn("python3 is required", proc.stderr)
 
-        grandchild_pid = int(pid_file.read_text().strip())
-        reap_deadline = time.monotonic() + 2.0
-        alive = True
-        while time.monotonic() < reap_deadline:
+    def start_child_stub(self):
+        self.stub("sleep 30 &\nchild=$!\ntrap 'wait \"$child\"; exit 0' TERM\n"
+                  "printf '%s\\n' \"$child\" > grandchild.pid\nwait \"$child\"\n")
+        return self.workdir / "grandchild.pid"
+
+    def assert_child_gone(self, pid_file):
+        pid = int(pid_file.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_timeout_kills_entire_process_group(self):
+        child = self.start_child_stub()
+        self.configure(**{WORKER: self.cli(timeoutSeconds=30)})
+        _, payload = self.result(self.invoke(RUNNER, WORKER, "--timeout", 1), 124)
+        self.assertTrue(payload["timedOut"])
+        self.assertEqual(payload["exitCode"], 124)
+        self.assert_child_gone(child)
+
+    def test_preflight_timeout_is_nonzero_and_kills_process_group(self):
+        child = self.start_child_stub()
+        self.configure(**{WORKER: self.cli(preflight={"command": ["{binary}"], "timeoutSeconds": 1})})
+        proc = self.invoke(PREFLIGHT)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("timed out", proc.stderr)
+        self.assert_child_gone(child)
+
+    def test_preflight_sigterm_kills_entire_process_group(self):
+        child = self.start_child_stub()
+        self.configure(**{WORKER: self.cli(preflight={"command": ["{binary}"]})})
+        with subprocess.Popen(
+            [str(PREFLIGHT), "--cwd", str(self.workdir), "--role", WORKER],
+            cwd=self.base, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
             try:
-                os.kill(grandchild_pid, 0)
-                time.sleep(0.05)
-            except ProcessLookupError:
-                alive = False
-                break
-        self.assertFalse(alive, f"orphan preflight grandchild {grandchild_pid} still alive")
+                deadline = time.monotonic() + 5
+                while not child.exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(child.exists(), "fake CLI did not start")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                stdout, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143, (stdout, stderr))
+        self.assert_child_gone(child)
 
-    def test_plugin_root_placeholder_in_binary_and_preflight(self):
-        self.write_user_config({
-            "roles": {
-                "plugin-role": {
-                    "readonly": False,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "cli",
-                    "cli": {
-                        "provider": "openai",
-                        "binary": "{pluginRoot}/scripts/resolve-roles.sh",
-                        "args": ["--cwd", "{workdir}", "validate"],
-                        "promptInput": "stdin",
-                        "outerModel": "gemini-4-hydrogen-low",
-                        "preflight": {
-                            "command": ["{pluginRoot}/scripts/resolve-roles.sh", "--cwd", "{workdir}", "validate"],
-                            "outputContains": '"ok":true',
-                        },
-                    },
-                },
-            },
-        })
-        pf = self.run_preflight("--role", "plugin-role")
-        self.assertEqual(pf.returncode, 0, (pf.stdout, pf.stderr))
-        self.assertIn(str(ROOT / "scripts" / "resolve-roles.sh"), pf.stdout)
+    def test_readonly_reviewer_rejects_add_dir_and_write_sandbox_config(self):
+        extra = self.base / "extra-dir"
+        extra.mkdir()
+        # Even when the configured binary is missing, run must reject readonly --add-dir with exit 2 (not 127).
+        missing_proc = self.invoke(RUNNER, REVIEWER, "--add-dir", extra)
+        self.assertEqual(missing_proc.returncode, 2, (missing_proc.stdout, missing_proc.stderr))
+        self.assertIn("readonly", missing_proc.stderr)
+        self.assertIn("--add-dir", missing_proc.stderr)
 
-        # Also verify {pluginRoot} expansion in run_cli args and binary
-        argv_log = self.base / "plugin_root_argv.json"
-        self.make_executable(
-            self.bin / "stubcli",
-            "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
-            "with open(os.environ['ARGV_LOG'], 'w') as f:\n"
-            "    json.dump(sys.argv[1:], f)\n"
-            "print('ok')\n",
-        )
-        self.write_user_config({
-            "roles": {
-                "plugin-arg-role": {
-                    "readonly": False,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "cli",
-                    "cli": {
-                        "provider": "openai",
-                        "binary": "stubcli",
-                        "args": ["--root", "{pluginRoot}", "--cwd", "{workdir}"],
-                        "promptInput": "stdin",
-                        "outerModel": "gemini-4-hydrogen-low",
-                    },
-                },
-            },
-        })
-        res = self.run_runner(
-            "--role", "plugin-arg-role", "--cwd", self.workdir,
-            stdin_text="task", env=dict(self.env, ARGV_LOG=str(argv_log)),
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(argv_log.read_text()), ["--root", str(ROOT), "--cwd", str(self.workdir)])
+        self.stub("printf 'ran\\n' > invoked.txt\n")
+        proc = self.invoke(RUNNER, REVIEWER, "--add-dir", extra)
+        self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+        self.assertIn("readonly", proc.stderr)
+        self.assertIn("--add-dir", proc.stderr)
+        self.assertFalse((self.workdir / "invoked.txt").exists())
+
+        for cfg in (self.cli(extraDirArgs=["--add-dir", "{dir}"]), self.cli(args=["-s", "workspace-write"])):
+            self.configure(**{REVIEWER: cfg})
+            for wrapper in (PREFLIGHT, RUNNER):
+                with self.subTest(cfg=cfg, wrapper=wrapper.name):
+                    res = self.invoke(wrapper, REVIEWER)
+                    self.assertEqual(res.returncode, 1, (res.stdout, res.stderr))
+                    self.assertIn("readonly reviewer roles", res.stderr)
+                    self.assertFalse((self.workdir / "invoked.txt").exists())
+
+    def test_truncation_to_empty_output_returns_exit_5_for_readonly(self):
+        self.stub("printf '\\xe4\\xb8\\xad'\n")
+        for limit in (0, 1, 2):
+            with self.subTest(limit=limit, role=REVIEWER):
+                body, payload = self.result(self.invoke(RUNNER, REVIEWER, "--max-output-bytes", limit), 5)
+                self.assertEqual(body, "")
+                self.assertTrue(payload["emptyOutput"])
+                self.assertEqual(payload["exitCode"], 0)
+            with self.subTest(limit=limit, role=WORKER):
+                body, payload = self.result(self.invoke(RUNNER, WORKER, "--max-output-bytes", limit), 0)
+                self.assertEqual(body, "")
+                self.assertTrue(payload["emptyOutput"])
+        self.stub("printf '  \\xe4\\xb8\\xad'\n")
+        body, payload = self.result(self.invoke(RUNNER, REVIEWER, "--max-output-bytes", 2), 5)
+        self.assertEqual(body, "")
+        self.assertTrue(payload["emptyOutput"])
+
+        # Multi-byte output where only the truncation marker would remain (budget leaves no valid chars).
+        self.stub("i=0; while [ \"$i\" -lt 100 ]; do printf '\\xe4\\xb8\\xad'; i=$((i + 1)); done\n")
+        body, payload = self.result(self.invoke(RUNNER, REVIEWER, "--max-output-bytes", 32), 5)
+        self.assertEqual(body, "")
+        self.assertTrue(payload["emptyOutput"])
+        self.assertEqual(payload["exitCode"], 0)
+
+        # Oversized whitespace-only output must also drop the truncation marker and report emptyOutput=true.
+        self.stub("printf '%65537s' ''\n")
+        body, payload = self.result(self.invoke(RUNNER, REVIEWER), 5)
+        self.assertEqual(body, "")
+        self.assertTrue(payload["emptyOutput"])
+        self.assertEqual(payload["exitCode"], 0)
+
+    def test_invalid_role_id_exit_codes_match_across_entrypoints(self):
+        self.stub("printf 'should not run\\n'\n")
+        for role, expected_code, expected_text in (
+            ("custom", 1, "invalid role ID"),
+            ("reviewer-missing", 3, "missing or disabled"),
+        ):
+            res_proc = subprocess.run(
+                [str(RESOLVER), "--cwd", str(self.workdir), "role", role],
+                cwd=self.base, env=self.env, capture_output=True, text=True, timeout=12,
+            )
+            pre_proc = self.invoke(PREFLIGHT, role)
+            run_proc = self.invoke(RUNNER, role)
+            for name, proc in (("resolve", res_proc), ("preflight", pre_proc), ("run", run_proc)):
+                with self.subTest(role=role, entry=name):
+                    self.assertEqual(proc.returncode, expected_code, (proc.stdout, proc.stderr))
+                    self.assertIn(expected_text, proc.stderr)
+
+    def test_detect_git_worktree_handles_probe_failures(self):
+        with patch.object(run_cli.subprocess, "run", side_effect=OSError("no git")):
+            self.assertFalse(run_cli.detect_git_worktree(self.workdir))
+        for code, stdout, expected in (
+            (128, b"true\n", False),
+            (0, b"false\n", False),
+            (0, b"true\n", True),
+        ):
+            fake = subprocess.CompletedProcess(["git"], code, stdout=stdout, stderr=b"")
+            with patch.object(run_cli.subprocess, "run", return_value=fake):
+                self.assertEqual(run_cli.detect_git_worktree(self.workdir), expected)
 
 
 if __name__ == "__main__":

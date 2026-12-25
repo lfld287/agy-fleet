@@ -1,4 +1,4 @@
-"""Deterministic CLI preflight and runner for AGY Fleet schemaVersion 2 roles."""
+"""Preflight and run one explicitly selected CLI role."""
 
 import argparse
 import json
@@ -10,16 +10,17 @@ import subprocess
 import sys
 import time
 
-SCRIPT_LIB_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_LIB_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_LIB_DIR))
+# Isolated/safe-path Python may omit the script directory from sys.path.
+SCRIPT_LIB_DIR = str(Path(__file__).resolve().parent)
+if not sys.path or sys.path[0] != SCRIPT_LIB_DIR:
+    sys.path.insert(0, SCRIPT_LIB_DIR)
 
 import resolve_roles  # noqa: E402
 
 
+PLUGIN_ROOT = resolve_roles.PLUGIN_ROOT
 RESULT_MARKER = "--- AGY_FLEET_CLI_RESULT_JSON ---"
 DEFAULT_MAX_OUTPUT_BYTES = 65536
-CLI_PROFILES = ("default", *resolve_roles.CLI_VARIANTS)
 
 
 class SignalReceived(BaseException):
@@ -28,19 +29,26 @@ class SignalReceived(BaseException):
         self.signum = signum
 
 
-def add_resolver_arguments(parser, cwd_required=False):
-    parser.add_argument(
-        "--cwd",
-        required=cwd_required,
-        default=None if cwd_required else os.getcwd(),
-        metavar="DIR",
-    )
-    parser.add_argument("--user-config-dir", metavar="DIR")
-    parser.add_argument("--no-user-config", action="store_true")
-    parser.add_argument("--project-config-dir", metavar="DIR")
-    parser.add_argument("--no-project-config", action="store_true")
-    parser.add_argument("--default-config", metavar="FILE")
-    parser.add_argument("--allow-project-cli", action="store_true")
+def parse_args(subcommand, argv):
+    parser = argparse.ArgumentParser(prog=f"{subcommand}-cli.sh", allow_abbrev=False)
+    parser.add_argument("--cwd", required=True, metavar="DIR")
+    parser.add_argument("--role", required=True, action="append", metavar="ROLE_ID")
+    if subcommand == "run":
+        parser.add_argument("--add-dir", action="append", default=[], metavar="DIR")
+        parser.add_argument("--timeout", type=int, metavar="SEC")
+        parser.add_argument("--max-output-bytes", type=int, default=DEFAULT_MAX_OUTPUT_BYTES, metavar="N")
+    args = parser.parse_args(argv)
+    if not args.cwd:
+        parser.error("--cwd must not be empty")
+    if len(args.role) != 1:
+        parser.error("--role must be supplied exactly once")
+    args.role = args.role[0]
+    if subcommand == "run":
+        if args.timeout is not None and args.timeout < 1:
+            parser.error("--timeout must be >= 1")
+        if args.max_output_bytes < 0:
+            parser.error("--max-output-bytes must be >= 0")
+    return args
 
 
 def resolve_workdir(cwd_value):
@@ -55,26 +63,25 @@ def resolve_workdir(cwd_value):
     return workdir
 
 
-def resolve_binary(cli_cfg, role_id):
-    candidates = [cli_cfg["binary"], *cli_cfg.get("fallbackBinaries", [])]
-    plugin_root = str(resolve_roles.PLUGIN_ROOT)
-    for raw_candidate in candidates:
-        candidate = raw_candidate.replace("{pluginRoot}", plugin_root)
-        if "/" in candidate or candidate.startswith("~"):
-            try:
-                path = Path(candidate).expanduser()
-            except (ValueError, RuntimeError):
-                continue
-            if path.is_file() and os.access(path, os.X_OK):
-                return os.path.abspath(str(path))
-        else:
-            found = shutil.which(candidate)
-            if found and os.path.isfile(found) and os.access(found, os.X_OK):
-                return os.path.abspath(found)
-    print(
-        f"Error: no executable binary found for role {role_id!r} (tried: {', '.join(candidates)})",
-        file=sys.stderr,
-    )
+def command_env(env, overrides):
+    child_env = {**env, **overrides}
+    # Empty and relative PATH entries would be interpreted against the workspace.
+    # If no entries remain, use a non-directory instead of an empty PATH.
+    entries = child_env.get("PATH", os.defpath).split(os.pathsep)
+    child_env["PATH"] = os.pathsep.join(entry for entry in entries if os.path.isabs(entry)) or os.devnull
+    return child_env
+
+
+def executable_path(command, env):
+    if "/" not in command and not command.startswith("~"):
+        found = shutil.which(command, path=env["PATH"])
+        return found if found and os.path.isfile(found) else None
+    try:
+        path = Path(command).expanduser()
+        if path.is_absolute() and path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    except (OSError, ValueError, RuntimeError):
+        pass
     return None
 
 
@@ -82,7 +89,7 @@ def substitute_placeholders(text, *, binary, workdir, extra_dir=None):
     result = (
         text.replace("{binary}", binary)
         .replace("{workdir}", workdir)
-        .replace("{pluginRoot}", str(resolve_roles.PLUGIN_ROOT))
+        .replace("{pluginRoot}", str(PLUGIN_ROOT))
     )
     if extra_dir is not None:
         result = result.replace("{dir}", extra_dir)
@@ -184,94 +191,23 @@ def _run_process_group(cmd, *, cwd, env, stdin_mode, stdin_bytes, timeout, merge
     }
 
 
-def parse_preflight_args(argv):
-    parser = argparse.ArgumentParser(prog="preflight-cli.sh", allow_abbrev=False)
-    add_resolver_arguments(parser, cwd_required=False)
-    parser.add_argument("--profile", choices=(*CLI_PROFILES, "all"), default="default")
-    target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--role", action="append", metavar="ROLE_ID")
-    target.add_argument("--review", metavar="REVIEW_ID")
-    target.add_argument("--all", action="store_true")
-    return parser.parse_args(argv)
-
-
-def run_preflight(argv):
-    args = parse_preflight_args(argv)
-    workdir = resolve_workdir(args.cwd)
-    if workdir is None:
-        return 2
-    try:
-        resolver = resolve_roles.Resolver(args)
-    except resolve_roles.ConfigError as error:
-        print(error, file=sys.stderr)
-        return 1
-
-    targets = []
-    if args.all:
-        targets = [role for role in resolver.roles.values() if role["mode"] == "cli"]
-    elif args.review is not None:
-        if args.review not in resolver.reviews:
-            print(f"review {args.review!r} is missing or disabled", file=sys.stderr)
-            return 3
-        review = resolver.reviews[args.review]
-        targets = [resolver.roles[role_id] for role_id in review["cliRoles"]]
-    else:
-        for role_id in dict.fromkeys(args.role):
-            if role_id not in resolver.roles:
-                print(f"role {role_id!r} is missing or disabled", file=sys.stderr)
-                return 3
-            role = resolver.roles[role_id]
-            if role["mode"] != "cli":
-                print(f"Error: role {role_id!r} is in {role['mode']!r} mode, not 'cli'", file=sys.stderr)
-                return 1
-            if args.profile == "fallback":
-                selected, _ = resolve_roles.select_cli_profile(role["cli"], "fallback")
-                if selected is None:
-                    print(f"Error: role {role_id!r} does not configure cli.fallback", file=sys.stderr)
-                    return 2
-            targets.append(role)
-
-    checked = False
-    for role in targets:
-        cli_cfg = role["cli"]
-        profiles = (
-            [name for name in CLI_PROFILES if name == "default" or cli_cfg.get(name) is not None]
-            if args.profile == "all" else [args.profile]
-        )
-        for profile in profiles:
-            selected, effective = resolve_roles.select_cli_profile(cli_cfg, profile)
-            if selected is None:
-                continue
-            checked = True
-            role_id = role["id"]
-            label = role_id if effective == "default" else f"{role_id} [{effective}]"
-            status = _preflight_profile(selected, label, workdir)
-            if status != 0:
-                return status
-
-    if not checked:
-        if args.profile == "fallback":
-            print("No active CLI roles configure cli.fallback; skipping.")
-        else:
-            print("No active CLI roles to preflight; skipping.")
-    return 0
-
-
-def _preflight_profile(cli_cfg, role_label, workdir):
-    binary_path = resolve_binary(cli_cfg, role_label)
-    if binary_path is None:
-        return 127
-    preflight = cli_cfg.get("preflight")
+def run_preflight(preflight, role_id, workdir, binary_path, env):
     if preflight is None:
-        print(f"Preflight OK: {role_label} ({binary_path}, no preflight command)")
+        print(f"Preflight OK: {role_id} ({binary_path}, no preflight command)")
         return 0
     cmd = [
         substitute_placeholders(part, binary=binary_path, workdir=str(workdir))
         for part in preflight["command"]
     ]
-    env = os.environ.copy()
-    env.update(cli_cfg.get("env", {}))
-    env.update(preflight.get("env", {}))
+    env = command_env(env, preflight.get("env", {}))
+    command = executable_path(cmd[0], env)
+    if command is None:
+        print(
+            f"Error: preflight command failed to start for role {role_id!r}: {cmd[0]!r} is not executable",
+            file=sys.stderr,
+        )
+        return 1
+    cmd[0] = command
     timeout = preflight.get("timeoutSeconds", 30)
     outcome = _run_process_group(
         cmd,
@@ -286,7 +222,7 @@ def _preflight_profile(cli_cfg, role_label, workdir):
         return outcome["signal_exit"]
     if outcome["os_error"] is not None:
         print(
-            f"Error: preflight command failed to start for role {role_label!r}: {outcome['os_error']}",
+            f"Error: preflight command failed to start for role {role_id!r}: {outcome['os_error']}",
             file=sys.stderr,
         )
         return 1
@@ -294,61 +230,44 @@ def _preflight_profile(cli_cfg, role_label, workdir):
     output = outcome["stdout_bytes"].decode("utf-8", errors="replace")
     if outcome["timed_out"]:
         print(
-            f"Error: preflight command timed out after {timeout}s for role {role_label!r}\n{output}".rstrip(),
+            f"Error: preflight command timed out after {timeout}s for role {role_id!r}\n{output}".rstrip(),
             file=sys.stderr,
         )
         return 1
     if outcome["exit_code"] != 0:
         print(
-            f"Error: preflight command exited {outcome['exit_code']} for role {role_label!r}:\n{output}".rstrip(),
+            f"Error: preflight command exited {outcome['exit_code']} for role {role_id!r}:\n{output}".rstrip(),
             file=sys.stderr,
         )
         return 1
     expected = preflight.get("outputContains")
     if expected is not None and expected not in output:
         print(
-            f"Error: preflight output for role {role_label!r} did not contain {expected!r}:\n{output}".rstrip(),
+            f"Error: preflight output for role {role_id!r} did not contain {expected!r}:\n{output}".rstrip(),
             file=sys.stderr,
         )
         return 1
-    print(f"Preflight OK: {role_label} ({binary_path})")
+    print(f"Preflight OK: {role_id} ({binary_path})")
     return 0
 
 
-def parse_run_args(argv):
-    parser = argparse.ArgumentParser(prog="run-cli.sh", allow_abbrev=False)
-    parser.add_argument("--role", required=True, metavar="ROLE_ID")
-    add_resolver_arguments(parser, cwd_required=True)
-    parser.add_argument("--profile", choices=CLI_PROFILES, default="default")
-    parser.add_argument("--add-dir", action="append", default=[], metavar="DIR")
-    parser.add_argument("--timeout", type=int, metavar="SEC")
-    parser.add_argument("--max-output-bytes", type=int, default=DEFAULT_MAX_OUTPUT_BYTES, metavar="N")
-    return parser.parse_args(argv)
-
-
-def _git_command(workdir, *git_args, text=True):
-    env = os.environ.copy()
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    return subprocess.run(
-        ["git", "-C", str(workdir), *git_args],
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=text,
-        check=False,
-    )
-
-
 def detect_git_worktree(workdir):
+    env = command_env(os.environ, {"GIT_OPTIONAL_LOCKS": "0"})
     try:
-        result = _git_command(workdir, "rev-parse", "--is-inside-work-tree", text=True)
+        result = subprocess.run(
+            ["git", "-C", str(workdir), "rev-parse", "--is-inside-work-tree"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
     except OSError:
         return False
-    return result.returncode == 0 and result.stdout.strip() == "true"
+    return result.returncode == 0 and result.stdout.strip() == b"true"
 
 
 def truncate_output(text, max_bytes):
-    if max_bytes <= 0:
+    if max_bytes <= 0 or not text.strip():
         return ""
     raw = text.encode("utf-8", errors="replace")
     if len(raw) <= max_bytes:
@@ -356,59 +275,26 @@ def truncate_output(text, max_bytes):
     omitted = len(raw) - max_bytes
     marker = f"\n... [truncated {omitted} bytes] ...\n".encode("utf-8")
     if max_bytes <= len(marker):
-        return raw[:max_bytes].decode("utf-8", errors="ignore")
+        head = raw[:max_bytes].decode("utf-8", errors="ignore")
+        return head if head.strip() else ""
     budget = max_bytes - len(marker)
     head_budget = budget // 2
     tail_budget = budget - head_budget
     head = raw[:head_budget].decode("utf-8", errors="ignore")
     tail = raw[len(raw) - tail_budget:].decode("utf-8", errors="ignore") if tail_budget else ""
+    if not head.strip() and not tail.strip():
+        return ""
     return head + marker.decode("utf-8") + tail
 
 
-def run_cli_command(argv):
-    args = parse_run_args(argv)
-    if args.timeout is not None and args.timeout < 1:
-        print("Error: --timeout must be >= 1", file=sys.stderr)
-        return 2
-    if args.max_output_bytes < 0:
-        print("Error: --max-output-bytes must be >= 0", file=sys.stderr)
-        return 2
-
-    workdir = resolve_workdir(args.cwd)
-    if workdir is None:
-        return 2
-
-    try:
-        resolver = resolve_roles.Resolver(args)
-    except resolve_roles.ConfigError as error:
-        print(error, file=sys.stderr)
-        return 1
-
-    if args.role not in resolver.roles:
-        print(f"role {args.role!r} is missing or disabled", file=sys.stderr)
-        return 3
-    role = resolver.roles[args.role]
-    if role["mode"] != "cli":
-        print(f"Error: role {args.role!r} is in {role['mode']!r} mode, not 'cli'", file=sys.stderr)
-        return 1
-
-    cli_cfg, effective_profile = resolve_roles.select_cli_profile(role["cli"], args.profile)
-    if cli_cfg is None:
-        print(f"Error: role {args.role!r} does not configure cli.fallback", file=sys.stderr)
-        return 2
-
+def run_cli_command(args, role, cli_cfg, workdir, binary_path, env):
     prompt = sys.stdin.read()
     if not prompt.strip():
         print("Error: prompt on stdin must not be empty", file=sys.stderr)
         return 2
 
-    binary_path = resolve_binary(cli_cfg, role["id"])
-    if binary_path is None:
-        return 127
-
-    in_git = detect_git_worktree(workdir)
-
-    if args.add_dir and not cli_cfg["extraDirArgs"]:
+    extra_dir_args = cli_cfg.get("extraDirArgs", [])
+    if args.add_dir and not extra_dir_args:
         print(f"Error: role {role['id']!r} does not configure extraDirArgs for --add-dir", file=sys.stderr)
         return 2
 
@@ -417,32 +303,35 @@ def run_cli_command(argv):
         substitute_placeholders(part, binary=binary_path, workdir=str(workdir))
         for part in cli_cfg["args"]
     )
-    if not in_git:
+    non_git_args = cli_cfg.get("nonGitArgs", [])
+    if non_git_args and not detect_git_worktree(workdir):
         cmd.extend(
             substitute_placeholders(part, binary=binary_path, workdir=str(workdir))
-            for part in cli_cfg["nonGitArgs"]
+            for part in non_git_args
         )
     for extra_dir in args.add_dir:
-        extra_dir_val = str(Path(extra_dir).expanduser()) if extra_dir.startswith("~") else extra_dir
+        try:
+            extra_dir_val = str(Path(extra_dir).expanduser()) if extra_dir.startswith("~") else extra_dir
+        except RuntimeError as error:
+            print(f"Error: invalid --add-dir {extra_dir!r}: {error}", file=sys.stderr)
+            return 2
         cmd.extend(
             substitute_placeholders(part, binary=binary_path, workdir=str(workdir), extra_dir=extra_dir_val)
-            for part in cli_cfg["extraDirArgs"]
+            for part in extra_dir_args
         )
 
-    if cli_cfg["promptInput"] == "stdin":
+    if cli_cfg.get("promptInput", "stdin") == "stdin":
         if cli_cfg.get("stdinArg") is not None:
             cmd.append(cli_cfg["stdinArg"])
         stdin_mode = subprocess.PIPE
         stdin_bytes = prompt.encode("utf-8")
     else:
-        cmd.extend(cli_cfg["promptPrefixArgs"])
+        cmd.extend(cli_cfg.get("promptPrefixArgs", []))
         cmd.append(prompt)
         stdin_mode = subprocess.DEVNULL
         stdin_bytes = None
 
-    env = os.environ.copy()
-    env.update(cli_cfg["env"])
-    timeout = args.timeout if args.timeout is not None else cli_cfg["timeoutSeconds"]
+    timeout = args.timeout if args.timeout is not None else cli_cfg.get("timeoutSeconds", 600)
 
     outcome = _run_process_group(
         cmd,
@@ -472,10 +361,9 @@ def run_cli_command(argv):
         if not stderr_text.endswith("\n"):
             sys.stderr.write("\n")
 
-    empty_output = stdout_text.strip() == ""
-
     rendered_stdout = truncate_output(stdout_text, args.max_output_bytes)
-    if rendered_stdout:
+    empty_output = rendered_stdout.strip() == ""
+    if not empty_output:
         sys.stdout.write(rendered_stdout)
         if not rendered_stdout.endswith("\n"):
             sys.stdout.write("\n")
@@ -488,9 +376,7 @@ def run_cli_command(argv):
         "durationMs": duration_ms,
         "emptyOutput": empty_output,
         "workdir": str(workdir),
-        "profile": args.profile,
-        "effectiveProfile": effective_profile,
-        "provider": cli_cfg["provider"],
+        "provider": role["provider"],
     }
     sys.stdout.write(f"{RESULT_MARKER}\n{json.dumps(result_payload, separators=(',', ':'))}\n")
 
@@ -509,10 +395,36 @@ def main(argv=None):
         print("Usage: run_cli.py {preflight|run} ...", file=sys.stderr)
         return 2
     subcommand = args_list[0]
-    rest = args_list[1:]
+    args = parse_args(subcommand, args_list[1:])
+    workdir = resolve_workdir(args.cwd)
+    if workdir is None:
+        return 2
+    try:
+        bindings = resolve_roles.load(workdir)
+        role = resolve_roles.resolve(bindings, args.role)
+    except resolve_roles.UnavailableRole as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return resolve_roles.EXIT_UNAVAILABLE_ROLE
+    except resolve_roles.ConfigError as error:
+        print(error, file=sys.stderr)
+        return resolve_roles.EXIT_CONFIG_ERROR
+    if role["mode"] != "cli":
+        print(f"Error: role {args.role!r} is in {role['mode']!r} mode, not 'cli'", file=sys.stderr)
+        return 1
+    if subcommand == "run" and args.add_dir and role["readonly"]:
+        print(f"Error: readonly role {role['id']!r} does not permit --add-dir", file=sys.stderr)
+        return 2
+
+    cli_cfg = bindings[args.role]
+    env = command_env(os.environ, cli_cfg.get("env", {}))
+    binary = cli_cfg["binary"].replace("{pluginRoot}", str(PLUGIN_ROOT))
+    binary_path = executable_path(binary, env)
+    if binary_path is None:
+        print(f"Error: no executable binary found for role {args.role!r}: {binary!r}", file=sys.stderr)
+        return 127
     if subcommand == "preflight":
-        return run_preflight(rest)
-    return run_cli_command(rest)
+        return run_preflight(cli_cfg.get("preflight"), role["id"], workdir, binary_path, env)
+    return run_cli_command(args, role, cli_cfg, workdir, binary_path, env)
 
 
 if __name__ == "__main__":

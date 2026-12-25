@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 from pathlib import Path
@@ -140,22 +139,12 @@ def read_git_status(workdir: str) -> str:
     return "\n".join(lines)
 
 
-def build_roles_summary(plugin_root: Path, workdir: str) -> str:
-    default_config = None
-    if "AGY_FLEET_DEFAULT_CONFIG" not in os.environ:
-        default_config = str(plugin_root / "config" / "roles.default.json")
-    args = argparse.Namespace(
-        cwd=workdir,
-        user_config_dir=None,
-        no_user_config=False,
-        project_config_dir=None,
-        no_project_config=False,
-        default_config=default_config,
-        allow_project_cli=False,
-    )
+def build_roles_summary(workdir: str, plugin_root: Path | None = None) -> str:
+    default_config = plugin_root / "config" / "roles.default.json" if plugin_root is not None else None
     try:
-        resolver = resolve_roles.Resolver(args)
-        return resolver.summary_text().strip()
+        return resolve_roles.summary_text(
+            resolve_roles.load(workdir, default_config=default_config)
+        ).strip()
     except resolve_roles.ConfigError as error:
         return escape_single_line(f"CONFIG_ERROR: {error}")
 
@@ -211,7 +200,7 @@ def main() -> int:
     except OSError:
         return fail_open()
 
-    roles_summary = build_roles_summary(plugin_root, workdir)
+    roles_summary = build_roles_summary(workdir, plugin_root)
     git_status = read_git_status(workdir)
 
     safe_plugin_root = escape_single_line(str(plugin_root))

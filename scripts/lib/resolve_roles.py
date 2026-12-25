@@ -1,4 +1,4 @@
-"""Resolve AGY Fleet roles, review groups, and CLI configurations from local config."""
+"""Resolve flat AGY Fleet role bindings without running configured commands."""
 
 from __future__ import annotations
 
@@ -12,1042 +12,308 @@ import sys
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
-LAYERS = ("default", "user", "project")
-ROLE_SLOTS = ("recon", "plan", "implement", "monitor")
-REVIEW_SLOTS = ("review", "interrogate", "council")
-SLOT_POLICIES = {
-    "recon": (("roles",), True),
-    "plan": (("roles", "reviews"), True),
-    "implement": (("roles",), False),
-    "monitor": (("roles",), False),
-    "review": (("roles", "reviews"), True),
-    "interrogate": (("roles", "reviews"), True),
-    "council": (("roles", "reviews"), True),
-}
-ROLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
-NATIVE_FALLBACK_FLAGS = ("fallbackToNativeOnPreflightFail", "fallbackToNativeOnTransientFailure")
-CLI_VARIANTS = ("fallback",)
-CLI_BINARY_BOUND_FIELDS = (
-    "fallbackBinaries", "args", "nonGitArgs", "extraDirArgs",
-    "stdinArg", "promptPrefixArgs", "env", "preflight",
-)
-CLI_VARIANT_FIELDS = (
-    "provider", "binary", "fallbackBinaries", "args", "nonGitArgs", "extraDirArgs",
-    "promptInput", "stdinArg", "promptPrefixArgs", "env",
-    "timeoutSeconds", "preflight", "outerModel", "outerLowQuotaFallback",
-)
-CLI_PREFLIGHT_FIELDS = ("command", "outputContains", "env", "timeoutSeconds")
-FIELDS = {
-    (): ("schemaVersion", "roles", "reviews", "slots"),
-    ("slots",): tuple(SLOT_POLICIES),
-    ("roles", "*"): (
-        "description", "prompt", "skill", "readonly", "workspace", "concurrentWorkspace",
-        "mode", "native", "cli",
-    ),
-    ("roles", "*", "native"): ("provider", "model", "lowQuotaFallback", "lowQuotaFallbackProvider"),
-    ("roles", "*", "cli"): CLI_VARIANT_FIELDS + NATIVE_FALLBACK_FLAGS + CLI_VARIANTS,
-    ("roles", "*", "cli", "preflight"): CLI_PREFLIGHT_FIELDS,
-    **{("roles", "*", "cli", variant): CLI_VARIANT_FIELDS for variant in CLI_VARIANTS},
-    **{("roles", "*", "cli", variant, "preflight"): CLI_PREFLIGHT_FIELDS for variant in CLI_VARIANTS},
-    ("reviews", "*"): (
-        "description", "members", "requireDistinctProviders", "minDistinctProviders",
-        "allowSameProviderFallback", "onMissingProvider", "onIncomplete", "maxRounds",
-    ),
-}
+BASE_ROLES = ("scout", "plan", "worker", "reviewer", "monitor")
+ROLE_ID = re.compile(r"(scout|plan|worker|reviewer|monitor)(?:-[a-z0-9][a-z0-9_-]*)?")
+PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
+CLI_REQUIRED = {"provider", "binary", "args", "outerModel"}
+CLI_EXTRA_LISTS = ("nonGitArgs", "extraDirArgs", "promptPrefixArgs")
+CLI_OPTIONAL = set(CLI_EXTRA_LISTS) | {"promptInput", "stdinArg", "env", "timeoutSeconds", "preflight"}
+PREFLIGHT_OPTIONAL = {"outputContains", "env", "timeoutSeconds"}
+LEGACY_KEYS = ("schemaVersion", "roles", "reviews", "slots")
+MIGRATE = "migrate to flat role bindings (provider/model, a trusted CLI object, or null)"
+EXIT_CONFIG_ERROR = 1
+EXIT_UNAVAILABLE_ROLE = 3
+WRITE_SANDBOX_MODES = frozenset({"workspace-write", "danger-full-access"})
+WRITE_PERMISSION_FLAGS = frozenset({
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--full-auto",
+    "--dangerously-skip-permissions",
+})
 
 
 class ConfigError(Exception):
-    def __init__(self, source, field, message):
-        layer, path = source
-        json_path = "$"
-        for part in field:
-            if isinstance(part, int):
-                json_path += f"[{part}]"
-            elif re.fullmatch(r"[a-zA-Z0-9_-]+", part):
-                json_path += "." + part
-            else:
-                json_path += "[" + json.dumps(part) + "]"
-        super().__init__(f"{layer}: {path}: {json_path}: {message}")
+    """An invalid configuration or unavailable role."""
 
 
-def readable_file(source, field):
-    """Return false for an absent path. An existing invalid entry shadows lower layers."""
-    _, path = source
+class UnavailableRole(ConfigError):
+    """A valid role ID that is missing or disabled."""
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        # Keys can contain secrets too, so don't print the duplicate's spelling.
+        raise ConfigError("duplicate JSON object key")
+    return result
+
+
+def _invalid_constant(_value):
+    raise ConfigError("invalid JSON constant")
+
+
+def _absolute_path(value, layer):
+    try:
+        if not value:
+            raise ValueError()
+        return Path(value).expanduser().absolute()
+    except (OSError, ValueError, RuntimeError, TypeError):
+        raise ConfigError(f"{layer}: invalid or empty path") from None
+
+
+def _project_root(cwd):
+    path = _absolute_path(cwd, "project --cwd")
+    try:
+        workdir = path.resolve(strict=True)
+        if workdir.is_dir():
+            for directory in (workdir, *workdir.parents):
+                git = directory / ".git"
+                if git.is_dir() or git.is_file():  # worktrees and submodules use a file
+                    return directory
+            return workdir
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise ConfigError(f"project: {path}: --cwd must be an existing accessible directory")
+
+
+def _read_layer(path, source, project_root):
     try:
         path.lstat()
     except FileNotFoundError:
-        return False
-    except (OSError, ValueError) as error:
-        raise ConfigError(source, field, str(error)) from error
+        if source == "default":
+            raise ConfigError(f"{source}: {path}: $: required config file is missing") from None
+        return {}
+    except (OSError, ValueError):
+        raise ConfigError(f"{source}: {path}: $: cannot access config file") from None
+
     try:
-        mode = path.stat().st_mode
-        if not stat.S_ISREG(mode):
-            raise ConfigError(source, field, "expected a regular file")
-        if not mode & (stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH) or not os.access(path, os.R_OK):
-            raise ConfigError(source, field, "file is unreadable")
-    except (OSError, ValueError) as error:
-        raise ConfigError(source, field, str(error)) from error
-    return True
-
-
-def reject_constant(value):
-    raise ValueError(f"invalid JSON constant {value}")
-
-
-def load_layer(source):
-    layer, path = source
-    if not readable_file(source, ()):
-        if layer == "default":
-            raise ConfigError(source, (), "required config file is missing")
-        return None
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
-    except (ValueError, OSError, RecursionError) as error:
-        raise ConfigError(source, (), str(error)) from error
-    if not isinstance(document, dict):
-        raise ConfigError(source, (), "expected a JSON object")
-    if "schemaVersion" in document:
-        version = document["schemaVersion"]
-        if type(version) is int and version == 1:
-            raise ConfigError(
-                source,
-                ("schemaVersion",),
-                "schemaVersion 1 is no longer supported; migrate to schemaVersion 2 "
-                "(replace mode 'codex' with 'cli', field 'codex' with 'cli', and remove slots.codexReview)",
-            )
-        if type(version) is not int or version != 2:
-            raise ConfigError(source, ("schemaVersion",), "expected schema version 2")
-    return document
-
-
-def project_config_dir(cwd):
-    path = Path(cwd)
-    try:
-        path = path.expanduser().resolve(strict=True)
-        if not path.is_dir():
-            raise ConfigError(("project", path), (), "--cwd must be a directory")
-        ancestors = (path, *path.parents)
-        git_depth = next(
-            (index for index, directory in enumerate(ancestors)
-             if (directory / ".git").is_dir() or (directory / ".git").is_file()),
-            0,
+        target = path.resolve(strict=True)
+        if project_root is not None and not target.is_relative_to(project_root):
+            raise ConfigError("project config must stay within the repository")
+        mode = target.stat().st_mode
+        if not stat.S_ISREG(mode) or not mode & 0o444:
+            raise ConfigError("expected a readable regular file")
+        document = json.loads(
+            target.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_constant,
         )
-        for directory in ancestors[:git_depth + 1]:
-            candidate = directory / ".agents" / "agy-fleet"
-            if any(os.path.lexists(candidate / item) for item in ("roles.json", "agents")):
-                return candidate
-    except (OSError, ValueError, RuntimeError) as error:
-        raise ConfigError(("project", path), (), str(error)) from error
-    return None
+        if not isinstance(document, dict):
+            raise ConfigError("expected a JSON object")
+        for key in LEGACY_KEYS:
+            if key in document:
+                raise ConfigError(f"legacy config field {key}; {MIGRATE}")
+        return document
+    except ConfigError as error:
+        raise ConfigError(f"{source}: {path}: $: {error}") from None
+    except json.JSONDecodeError as error:
+        raise ConfigError(f"{source}: {path}: $: invalid JSON at line {error.lineno}, column {error.colno}") from None
+    except (OSError, ValueError, RuntimeError):
+        raise ConfigError(f"{source}: {path}: $: cannot read config as UTF-8 JSON") from None
 
 
-def config_path(layer, value):
-    path = Path(value)
-    try:
-        return path.expanduser().absolute()
-    except (OSError, ValueError, RuntimeError) as error:
-        raise ConfigError((layer, path), (), str(error)) from error
+def _text(value):
+    return (isinstance(value, str) and "\0" not in value
+            and not re.search(r"[\ud800-\udfff]", value))
 
 
-def config_locations(args):
-    default = args.default_config
-    if default is None:
-        default = os.environ.get("AGY_FLEET_DEFAULT_CONFIG", PLUGIN_ROOT / "config" / "roles.default.json")
-    user = args.user_config_dir
-    if user is None:
-        user = os.environ.get("AGY_FLEET_USER_CONFIG_DIR", "~/.gemini/config/agy-fleet")
-    project = args.project_config_dir
-    if project is None:
-        project = os.environ.get("AGY_FLEET_PROJECT_CONFIG_DIR")
-    directories = dict.fromkeys(LAYERS)
-    directories["default"] = PLUGIN_ROOT
-    for layer, value, disabled in [
-        ("user", user, args.no_user_config), ("project", project, args.no_project_config),
-    ]:
-        if disabled:
+def _argv(value):
+    return isinstance(value, list) and all(_text(item) for item in value)
+
+
+def _tagged_args(field, items):
+    return [(field, item) for item in items]
+
+
+def _validate_readonly_args(tagged_argv, fail):
+    for index, (field, arg) in enumerate(tagged_argv):
+        if arg == "--":
+            break
+        if arg in WRITE_PERMISSION_FLAGS:
+            fail(field, "readonly reviewer roles may not configure write-permission arguments")
+        if arg in ("-s", "--sandbox"):
+            if index + 1 < len(tagged_argv) and tagged_argv[index + 1][1] in WRITE_SANDBOX_MODES:
+                fail(field, "readonly reviewer roles may not configure write sandbox modes")
             continue
-        if value:
-            directories[layer] = config_path(layer, value)
-        elif value is None:
-            directories[layer] = project_config_dir(args.cwd)
-    return config_path("default", default), directories
+        for prefix in ("--sandbox=", "-s=", "-s"):
+            if arg.startswith(prefix) and arg[len(prefix):] in WRITE_SANDBOX_MODES:
+                fail(field, "readonly reviewer roles may not configure write sandbox modes")
 
 
-def select_cli_profile(cli_cfg, profile="default") -> tuple[dict | None, str | None]:
-    """Return the selected CLI configuration and its effective profile name."""
-    if profile == "default":
-        return cli_cfg, "default"
-    if profile in CLI_VARIANTS:
-        variant = cli_cfg.get(profile)
-        if variant is not None:
-            return variant, profile
-    return None, None
+def _validate_cli(config, location, *, readonly=False):
+    def fail(field, message):
+        raise ConfigError(f"{location}{'.' + field if field else ''}: {message}")
 
+    def fields(value, required, optional, prefix=""):
+        if value.keys() - required - optional:
+            fail(prefix.rstrip("."), f"unsupported CLI field; {MIGRATE}")
+        for key in sorted(required - value.keys()):
+            fail(prefix + key, "required CLI field is missing")
 
-class Resolver:
-    def __init__(self, args):
-        self.allow_project_cli = bool(
-            getattr(args, "allow_project_cli", False)
-            or os.environ.get("AGY_FLEET_ALLOW_PROJECT_CLI") == "1"
-        )
-        default_file, self.directories = config_locations(args)
-        self.default_source = ("default", default_file)
-        self.config = {}
-        self.origins = {}
-        self.sources = dict.fromkeys(self.directories)
-        for layer, directory in self.directories.items():
-            if directory is None:
-                continue
-            path = default_file if layer == "default" else directory / "roles.json"
-            source = (layer, path)
-            document = load_layer(source)
-            if document is not None:
-                self.merge(self.config, document, source, ())
-                self.sources[layer] = str(path)
-
-        self.expect(self.config, (), "schemaVersion", int)
-        role_registry = self.expect(self.config, (), "roles", dict)
-        review_registry = self.expect(self.config, (), "reviews", dict)
-        self.slots = self.expect(self.config, (), "slots", dict)
-        self.roles = {
-            role_id: self.resolve_role(role_id, role)
-            for role_id, role in role_registry.items() if role is not None
-        }
-        self.reviews = {
-            review_id: self.resolve_review(review_id, review)
-            for review_id, review in review_registry.items() if review is not None
-        }
-        self.validate_slots()
-
-    def merge(self, base, update, source, path):
-        shape = path
-        if len(path) > 1 and path[0] in ("roles", "reviews"):
-            shape = (path[0], "*", *path[2:])
-        allowed = FIELDS.get(shape)
-        merging_cli = shape == ("roles", "*", "cli")
-        merging_variant = len(shape) == 4 and shape[:3] == ("roles", "*", "cli") and shape[3] in CLI_VARIANTS
-        if merging_cli:
-            # Use the previous layer's inherited values regardless of the order of keys in this update.
-            base_binary = base.get("binary")
-            base_prompt_input = base.get("promptInput")
-
-        def _clean_origins(target_path):
-            for origin_path in list(self.origins):
-                if origin_path[:len(target_path)] == target_path:
-                    del self.origins[origin_path]
-
-        for key, new in update.items():
-            field = (*path, key)
-            if path == ("slots",) and key == "codexReview":
-                raise ConfigError(
-                    source,
-                    field,
-                    "slots.codexReview was removed in schemaVersion 2; migrate to schemaVersion 2 and remove slots.codexReview",
-                )
-            if path == ("slots",) and key == "coordinator":
-                raise ConfigError(
-                    source,
-                    field,
-                    "slots.coordinator was removed; agy-fleet no longer configures coordinator",
-                )
-            if len(path) == 2 and path[0] == "roles" and key == "codex":
-                raise ConfigError(
-                    source,
-                    field,
-                    "role field 'codex' was replaced by 'cli' in schemaVersion 2; migrate 'codex' to 'cli'",
-                )
-            if len(path) == 2 and path[0] == "roles" and key == "mcp":
-                raise ConfigError(
-                    source,
-                    field,
-                    "role field 'mcp' was removed; migrate to mode 'cli'",
-                )
-            if allowed is not None and key not in allowed:
-                raise ConfigError(source, field, "unknown key")
-            if (
-                source[0] == "project"
-                and not self.allow_project_cli
-                and len(path) == 2
-                and path[0] == "roles"
-                and key == "cli"
-                and new is not None
+    def options(value, prefix=""):
+        if "env" in value:
+            env = value["env"]
+            if not isinstance(env, dict) or not all(
+                _text(key) and key and "=" not in key and _text(item) for key, item in env.items()
             ):
-                raise ConfigError(
-                    source,
-                    field,
-                    f"project config cannot define or override '{key}' without --allow-project-cli",
-                )
-            if path == ("roles",) and (not ROLE_ID.fullmatch(key) or key in ("all", "coordinator") or key.startswith("coordinator-")):
-                raise ConfigError(source, field, "invalid or reserved role ID")
-            old = base.get(key)
-            if old is not None and new is not None and type(old) is not type(new):
-                raise ConfigError(source, field, f"type conflict ({type(old).__name__} vs. {type(new).__name__})")
-            if isinstance(old, dict):
-                if not isinstance(new, dict):
-                    _clean_origins(field)
-                elif merging_cli and key in CLI_VARIANTS:
-                    prev_binary = old.get("binary") if old.get("binary") is not None else base_binary
-                    new_binary = new.get("binary")
-                    if new_binary is not None and prev_binary is not None and new_binary != prev_binary:
-                        for name in CLI_BINARY_BOUND_FIELDS:
-                            if name in old:
-                                del old[name]
-                                _clean_origins((*field, name))
+                fail(prefix + "env", "expected environment names mapped to string values")
+        if "timeoutSeconds" in value:
+            timeout = value["timeoutSeconds"]
+            if type(timeout) is not int or timeout < 1:
+                fail(prefix + "timeoutSeconds", "expected a positive integer")
 
-                    prev_input = old.get("promptInput") if old.get("promptInput") is not None else base_prompt_input
-                    new_input = new.get("promptInput")
-                    if new_input in ("stdin", "arg") and new_input != prev_input:
-                        incompatible = "stdinArg" if new_input == "arg" else "promptPrefixArgs"
-                        if incompatible in old and incompatible not in new:
-                            del old[incompatible]
-                            _clean_origins((*field, incompatible))
-                elif merging_variant and key == "preflight":
-                    old = {}
-                    _clean_origins(field)
-            self.origins[field] = source
-            if isinstance(new, dict):
-                base[key] = {} if old is None else old
-                self.merge(base[key], new, source, field)
-            else:
-                base[key] = new
-
-    def origin(self, path):
-        for length in range(len(path), 0, -1):
-            if path[:length] in self.origins:
-                return self.origins[path[:length]]
-        return self.default_source
-
-    def invalid(self, path, message, source=None):
-        raise ConfigError(source or self.origin(path), path, message)
-
-    def latest_source(self, *paths):
-        return max((self.origin(path) for path in paths), key=lambda source: LAYERS.index(source[0]))
-
-    def expect(self, node, path, key, kind, optional=False, extra_origins=()):
-        value = node.get(key)
-        if value is None and optional:
-            return None
-        if type(value) is not kind or (kind is str and not value):
-            field = (*path, key)
-            source = self.latest_source(field, *extra_origins) if extra_origins else None
-            self.invalid(field, f"expected {'nonempty ' if kind is str else ''}{kind.__name__}", source)
-        return value
-
-    def expect_positive_int(self, node, path, key, default):
-        value = node.get(key)
-        if value is None:
-            return default
-        if type(value) is not int or value < 1:
-            self.invalid((*path, key), "expected integer >= 1")
-        return value
-
-    def expect_str_list(self, node, path, key, nonempty_items=False, required=False, nonempty_list=False):
-        value = node.get(key)
-        if value is None:
-            if required:
-                self.invalid((*path, key), "expected nonempty list")
-            return []
-        if type(value) is not list:
-            self.invalid((*path, key), "expected list")
-        if nonempty_list and not value:
-            self.invalid((*path, key), "expected nonempty list")
-        for index, item in enumerate(value):
-            if type(item) is not str or (nonempty_items and not item):
-                self.invalid((*path, key, index), f"expected {'nonempty ' if nonempty_items else ''}str")
-        return list(value)
-
-    def expect_env_dict(self, node, path, key):
-        value = node.get(key)
-        if value is None:
-            return {}
-        if type(value) is not dict:
-            self.invalid((*path, key), "expected dict")
-        for env_key, env_val in value.items():
-            if type(env_key) is not str or not env_key:
-                self.invalid((*path, key, env_key), "expected nonempty str env key")
-            if type(env_val) is not str:
-                self.invalid((*path, key, env_key), "expected str env value")
-        return dict(value)
-
-    def lookup_asset(self, relative, field):
-        for layer in reversed(LAYERS):
-            directory = self.directories[layer]
-            if directory is not None:
-                path = directory / relative
-                if readable_file((layer, path), field):
-                    return str(path), layer
-        return None, None
-
-    def resolve_prompt(self, prompt, field):
-        if prompt is None:
-            return None, None
-        path = Path(prompt)
-        if path.is_absolute() or prompt.startswith("~/"):
-            try:
-                path = path.expanduser()
-            except (ValueError, RuntimeError) as error:
-                self.invalid(field, str(error))
-            if readable_file((self.origin(field)[0], path), field):
-                return str(path), "absolute"
+    fields(config, CLI_REQUIRED, CLI_OPTIONAL)
+    for key, pattern in (("provider", PROVIDER), ("outerModel", MODEL)):
+        if not isinstance(config[key], str) or not pattern.fullmatch(config[key]):
+            fail(key, "expected an identifier")
+    if not _text(config["binary"]) or not config["binary"].strip():
+        fail("binary", "expected a nonempty executable name or path")
+    for key in ("args", *CLI_EXTRA_LISTS):
+        if key in config and not _argv(config[key]):
+            fail(key, "expected an array of argument strings")
+    prompt_input = config.get("promptInput", "stdin")
+    if prompt_input not in ("stdin", "arg"):
+        fail("promptInput", "expected 'stdin' or 'arg'")
+    if "stdinArg" in config and (not _text(config["stdinArg"]) or not config["stdinArg"]):
+        fail("stdinArg", "expected a nonempty argument string")
+    if "stdinArg" in config and prompt_input != "stdin":
+        fail("stdinArg", "requires promptInput 'stdin'")
+    if config.get("promptPrefixArgs") and prompt_input != "arg":
+        fail("promptPrefixArgs", "requires promptInput 'arg'")
+    if readonly:
+        if "extraDirArgs" in config:
+            fail("extraDirArgs", "readonly reviewer roles may not configure extraDirArgs")
+        base_args = _tagged_args("args", config["args"])
+        non_git_args = _tagged_args("nonGitArgs", config.get("nonGitArgs", []))
+        if prompt_input == "stdin":
+            tail_args = _tagged_args("stdinArg", [config["stdinArg"]]) if "stdinArg" in config else []
         else:
-            if ".." in path.parts:
-                self.invalid(field, "relative prompt paths cannot contain '..'")
-            result = self.lookup_asset(Path("agents") / path, field)
-            if result[0] is not None:
-                return result
-        self.invalid(field, f"prompt has no readable file: {prompt!r}")
+            tail_args = _tagged_args("promptPrefixArgs", config.get("promptPrefixArgs", []))
+        _validate_readonly_args(base_args + tail_args, fail)
+        if non_git_args:
+            _validate_readonly_args(base_args + non_git_args + tail_args, fail)
+    options(config)
 
-    def resolve_role(self, role_id, role):
-        path = ("roles", role_id)
-        if not isinstance(role, dict):
-            self.invalid(path, "expected a role object or null")
-        for key in ("description", "prompt", "skill", "concurrentWorkspace"):
-            self.expect(role, path, key, str, optional=True)
-        self.expect(role, path, "readonly", bool)
-        self.expect(role, path, "workspace", str)
-        mode_field = (*path, "mode")
-        mode = self.expect(role, path, "mode", str)
-        if mode == "codex":
-            self.invalid(mode_field, "mode 'codex' was replaced by 'cli' in schemaVersion 2; migrate mode to 'cli'")
-        if mode == "mcp":
-            self.invalid(
-                mode_field,
-                "mode 'mcp' was removed; migrate mode to 'cli'",
-            )
-        if mode not in ("native", "cli"):
-            self.invalid(mode_field, "expected 'native' or 'cli'")
-        native = self.expect(role, path, "native", dict, optional=mode != "native", extra_origins=(mode_field,))
-        cli_cfg = self.expect(role, path, "cli", dict, optional=mode != "cli", extra_origins=(mode_field,))
-        resolved = dict(role)
-        if native is not None:
-            native_path = (*path, "native")
-            native_extra = (mode_field,) if mode == "native" else ()
-            self.expect(native, native_path, "provider", str, extra_origins=native_extra)
-            self.expect(native, native_path, "model", str, extra_origins=native_extra)
-            for key in ("lowQuotaFallback", "lowQuotaFallbackProvider"):
-                self.expect(native, native_path, key, str, optional=True)
-            resolved["native"] = dict(native)
-        if cli_cfg is not None:
-            resolved["cli"] = self.resolve_cli(role_id, cli_cfg, mode, native)
-        prompt = role.get("prompt", f"{role_id}.md")
-        prompt_path, prompt_source = self.resolve_prompt(prompt, (*path, "prompt"))
-        return dict(
-            resolved,
-            id=role_id,
-            prompt=prompt,
-            promptPath=prompt_path,
-            promptSource=prompt_source,
-            effectiveProvider=resolved[mode]["provider"],
-            requiresCliPreflight=mode == "cli",
-        )
+    if "preflight" in config:
+        value = config["preflight"]
+        if not isinstance(value, dict):
+            fail("preflight", "expected an object")
+        fields(value, {"command"}, PREFLIGHT_OPTIONAL, "preflight.")
+        command = value["command"]
+        if not _argv(command) or not command or not command[0].strip():
+            fail("preflight.command", "expected a nonempty argv with an executable first")
+        if readonly:
+            _validate_readonly_args(_tagged_args("preflight.command", command[1:]), fail)
+        if "outputContains" in value and (not _text(value["outputContains"]) or not value["outputContains"]):
+            fail("preflight.outputContains", "expected a nonempty string")
+        options(value, "preflight.")
 
-    def resolve_cli(self, role_id, cli_cfg, mode, native):
-        path = ("roles", role_id, "cli")
-        normalized = self._normalize_cli_fields(cli_cfg, path, mode)
-        for flag in NATIVE_FALLBACK_FLAGS:
-            flag_value = self.expect(cli_cfg, path, flag, bool, optional=True)
-            if flag_value and native is None:
-                field = (*path, flag)
-                self.invalid(
-                    field,
-                    "requires a native configuration",
-                    self.latest_source(field, ("roles", role_id, "native")),
-                )
-            normalized[flag] = bool(flag_value)
-        for variant in CLI_VARIANTS:
-            override = self.expect(cli_cfg, path, variant, dict, optional=True)
-            normalized[variant] = self._normalize_cli_profile(normalized, override, (*path, variant), mode)
-        return normalized
 
-    def _normalize_cli_profile(self, base, override, path, mode):
-        if override is None:
-            return None
-        profile = {key: base[key] for key in CLI_VARIANT_FIELDS if key in base}
-        if override.get("binary", base.get("binary")) != base.get("binary"):
-            # Arguments, environment, and preflight belong to the executable, not the role.
-            profile.update(dict.fromkeys(CLI_BINARY_BOUND_FIELDS))
-        inherited_env = profile["env"] or {}
-        profile.update(override)
-        if "env" in override:
-            env = self.expect_env_dict(override, path, "env")
-            profile["env"] = {**inherited_env, **env} if override["env"] is not None else {}
-        if profile["timeoutSeconds"] is None:
-            profile["timeoutSeconds"] = base["timeoutSeconds"]
-        if "promptInput" in override and profile["promptInput"] != base.get("promptInput"):
-            if profile["promptInput"] == "arg" and "stdinArg" not in override:
-                profile["stdinArg"] = None
-            if profile["promptInput"] == "stdin" and "promptPrefixArgs" not in override:
-                profile["promptPrefixArgs"] = []
-        prompt_field = (*path, "promptInput") if "promptInput" in override else (*path[:-1], "promptInput")
-        return self._normalize_cli_fields(profile, path, mode, prompt_field)
-
-    def _normalize_cli_fields(self, cli_cfg, path, mode, prompt_field=None):
-        optional = mode != "cli"
-        mode_origins = ((*path[:2], "mode"),) if not optional else ()
-        if prompt_field is None:
-            prompt_field = (*path, "promptInput")
-        self.expect(cli_cfg, path, "provider", str, optional=optional, extra_origins=mode_origins)
-        self.expect(cli_cfg, path, "binary", str, optional=optional, extra_origins=mode_origins)
-        fallback_binaries = self.expect_str_list(cli_cfg, path, "fallbackBinaries", nonempty_items=True)
-        args = self.expect_str_list(cli_cfg, path, "args", nonempty_items=False)
-        non_git_args = self.expect_str_list(cli_cfg, path, "nonGitArgs", nonempty_items=False)
-        extra_dir_args = self.expect_str_list(cli_cfg, path, "extraDirArgs", nonempty_items=False)
-        prompt_input = self.expect(cli_cfg, path, "promptInput", str, optional=optional, extra_origins=mode_origins)
-        if prompt_input is not None and prompt_input not in ("stdin", "arg"):
-            self.invalid((*path, "promptInput"), "expected 'stdin' or 'arg'")
-        stdin_arg = self.expect(cli_cfg, path, "stdinArg", str, optional=True)
-        prompt_prefix_args = self.expect_str_list(cli_cfg, path, "promptPrefixArgs", nonempty_items=False)
-        if stdin_arg is not None and prompt_input == "arg":
-            field = (*path, "stdinArg")
-            self.invalid(
-                field,
-                "stdinArg cannot be set when promptInput is 'arg'",
-                self.latest_source(field, prompt_field),
-            )
-        if prompt_prefix_args and prompt_input == "stdin":
-            field = (*path, "promptPrefixArgs")
-            self.invalid(
-                field,
-                "promptPrefixArgs cannot be non-empty when promptInput is 'stdin'",
-                self.latest_source(field, prompt_field),
-            )
-        env = self.expect_env_dict(cli_cfg, path, "env")
-        timeout_seconds = self.expect_positive_int(cli_cfg, path, "timeoutSeconds", default=600)
-        preflight_raw = self.expect(cli_cfg, path, "preflight", dict, optional=True)
-        preflight = None
-        if preflight_raw is not None:
-            pf_path = (*path, "preflight")
-            command = self.expect_str_list(
-                preflight_raw, pf_path, "command", nonempty_items=True, required=True, nonempty_list=True,
-            )
-            self.expect(preflight_raw, pf_path, "outputContains", str, optional=True)
-            pf_env = self.expect_env_dict(preflight_raw, pf_path, "env")
-            pf_timeout = self.expect_positive_int(preflight_raw, pf_path, "timeoutSeconds", default=30)
-            preflight = dict(preflight_raw, command=command, env=pf_env, timeoutSeconds=pf_timeout)
-        self.expect(cli_cfg, path, "outerModel", str, optional=optional, extra_origins=mode_origins)
-        self.expect(cli_cfg, path, "outerLowQuotaFallback", str, optional=True)
-        return dict(
-            cli_cfg, fallbackBinaries=fallback_binaries, args=args, nonGitArgs=non_git_args,
-            extraDirArgs=extra_dir_args, promptPrefixArgs=prompt_prefix_args, env=env,
-            timeoutSeconds=timeout_seconds, preflight=preflight,
-        )
-
-    def resolve_review(self, review_id, review):
-        path = ("reviews", review_id)
-        if not isinstance(review, dict):
-            self.invalid(path, "expected a review object or null")
-        self.expect(review, path, "description", str, optional=True)
-        for key in ("onMissingProvider", "onIncomplete"):
-            value = self.expect(review, path, key, str, optional=True)
-            if value is not None and value not in ("block", "mark-incomplete"):
-                self.invalid((*path, key), "expected 'block' or 'mark-incomplete'")
-        rounds = self.expect(review, path, "maxRounds", int, optional=True)
-        if rounds is not None and rounds < 1:
-            self.invalid((*path, "maxRounds"), "must be at least 1")
-        members = self.expect(review, path, "members", list)
-        minimum = self.expect(review, path, "minDistinctProviders", int)
-        distinct = self.expect(review, path, "requireDistinctProviders", bool, optional=True)
-        allow_fallback = self.expect(review, path, "allowSameProviderFallback", bool, optional=True)
-        if not members:
-            self.invalid((*path, "members"), "review must have at least one member")
-        member_roles = {}
-        for index, member in enumerate(members):
-            field = (*path, "members", index)
-            if not isinstance(member, str) or member not in self.roles:
-                self.invalid(field, f"invalid or missing review member: {member!r}")
-            if member in member_roles:
-                self.invalid(field, f"duplicate review member: {member}")
-            role = self.roles[member]
-            if not role["readonly"]:
-                self.invalid(
-                    field,
-                    f"review member {member!r} must be readonly",
-                    self.latest_source(field, ("roles", member, "readonly")),
-                )
-            member_roles[member] = role
-        if not 1 <= minimum <= len(members):
-            self.invalid((*path, "minDistinctProviders"), "must be between 1 and the number of members")
-        providers = {member: role["effectiveProvider"] for member, role in member_roles.items()}
-        unique_providers = list(dict.fromkeys(providers.values()))
-        provider_fields = [
-            origin_path
-            for name, role in member_roles.items()
-            for origin_path in (("roles", name, "mode"), ("roles", name, role["mode"], "provider"))
-        ]
-        review_fields = tuple(
-            field for key in ("members", "minDistinctProviders", "requireDistinctProviders")
-            if (field := (*path, key)) in self.origins
-        )
-        fallback_field = (*path, "allowSameProviderFallback")
-        fallback_fields = (fallback_field,) if fallback_field in self.origins else ()
-        if distinct and len(unique_providers) < minimum:
-            field = (*path, "minDistinctProviders")
-            source = self.latest_source(*review_fields, *provider_fields)
-            self.invalid(field, f"only {len(unique_providers)} distinct providers are available", source)
-        if distinct and allow_fallback is not True:
-            for member, role in member_roles.items():
-                if role["mode"] != "native" or role["native"].get("lowQuotaFallback") is None:
-                    continue
-                field = ("roles", member, "native", "lowQuotaFallbackProvider")
-                fallback = role["native"].get("lowQuotaFallbackProvider")
-                if fallback is None:
-                    self.invalid(
-                        field,
-                        f"required for Native fallback in review {review_id!r}",
-                        self.latest_source(
-                            field, ("roles", member, "mode"), ("roles", member, "native", "lowQuotaFallback"),
-                        ),
-                    )
-                other_providers = {provider for name, provider in providers.items() if name != member}
-                if fallback in other_providers or len(other_providers | {fallback}) < minimum:
-                    source = self.latest_source(
-                        field, ("roles", member, "mode"), ("roles", member, "native", "lowQuotaFallback"),
-                        *review_fields, *fallback_fields, *provider_fields,
-                    )
-                    self.invalid(
-                        field,
-                        f"fallback would reuse a provider or leave too few distinct providers in review {review_id!r}",
-                        source,
-                    )
-        if distinct:
-            member_options = {member: {provider} for member, provider in providers.items()}
-            for member, role in member_roles.items():
-                mode_key = role["mode"]
-                if mode_key == "cli":
-                    member_options[member].update(
-                        role[mode_key][variant]["provider"]
-                        for variant in CLI_VARIANTS
-                        if role[mode_key][variant] is not None
-                    )
-
-            for member, role in member_roles.items():
-                mode_key = role["mode"]
-                if mode_key != "cli":
-                    continue
-                for variant in CLI_VARIANTS:
-                    profile = role[mode_key][variant]
-                    if profile is None:
-                        continue
-                    provider = profile["provider"]
-                    if provider == providers[member]:
-                        continue
-
-                    colliding_others = [
-                        name for name, options in member_options.items()
-                        if name != member and provider in options
-                    ]
-                    reuses = bool(colliding_others) and allow_fallback is not True
-                    forced_other = {
-                        providers[name] for name, options in member_options.items()
-                        if name != member and provider not in options
-                    }
-                    if reuses or len(forced_other | {provider}) < minimum:
-                        field = ("roles", member, mode_key, variant, "provider")
-                        conflict_fields = [field, ("roles", member, "mode"), *review_fields, *fallback_fields]
-                        for name in colliding_others or [name for name in member_roles if name != member]:
-                            other_role = member_roles[name]
-                            other_mode = other_role["mode"]
-                            conflict_fields.append(("roles", name, "mode"))
-                            if providers[name] == provider:
-                                conflict_fields.append(("roles", name, other_mode, "provider"))
-                            else:
-                                matched_variant = (
-                                    next(
-                                        (
-                                            other_variant
-                                            for other_variant in CLI_VARIANTS
-                                            if other_role[other_mode][other_variant] is not None
-                                            and other_role[other_mode][other_variant]["provider"] == provider
-                                        ),
-                                        None,
-                                    )
-                                    if other_mode == "cli"
-                                    else None
-                                )
-                                if matched_variant is not None:
-                                    conflict_fields.append(("roles", name, other_mode, matched_variant, "provider"))
-                                else:
-                                    conflict_fields.append(("roles", name, other_mode, "provider"))
-                        self.invalid(
-                            field,
-                            f"roles.{member}.{mode_key}.{variant}.provider {provider!r} "
-                            f"violates review policy {review_id!r} distinct provider requirements",
-                            self.latest_source(*conflict_fields),
-                        )
-        cli_roles = list(dict.fromkeys(
-            member for member, role in member_roles.items() if role["mode"] == "cli"
-        ))
-        return dict(
-            review,
-            id=review_id,
-            distinctProviders=unique_providers,
-            requiresCliPreflight=any(role["requiresCliPreflight"] for role in member_roles.values()),
-            cliRoles=cli_roles,
-            memberRoles=list(member_roles.values()),
-        )
-
-    def _slot_matches(self, slot, target):
-        registries, _ = SLOT_POLICIES[slot]
-        registry_map = {"roles": self.roles, "reviews": self.reviews}
-        return [
-            (registry, registry_map[registry][target])
-            for registry in registries
-            if target in registry_map[registry]
-        ]
-
-    def resolve_slot(self, name):
-        if name not in SLOT_POLICIES:
-            return None
-        target = self.slots.get(name)
-        if target is None:
-            return None
-        matches = self._slot_matches(name, target)
-        if len(matches) != 1:
-            return None
-        registry, entry = matches[0]
-        kind = "role" if registry == "roles" else "review"
-        return {"slot": name, "kind": kind, "target": target, kind: entry}
-
-    def validate_slots(self):
-        for slot, (registries, require_readonly) in SLOT_POLICIES.items():
-            path = ("slots", slot)
-            if slot not in self.slots:
-                self.invalid(path, "missing slot")
-            target = self.expect(self.slots, ("slots",), slot, str, optional=True)
-            if target is None:
+def load(cwd: str | Path, *, default_config: str | Path | None = None) -> dict[str, str | dict]:
+    """Load defaults, user, then project, replacing (not merging) each binding."""
+    root = _project_root(cwd)
+    if "AGY_FLEET_DEFAULT_CONFIG" in os.environ:
+        default_path = os.environ["AGY_FLEET_DEFAULT_CONFIG"]
+    elif default_config is not None:
+        default_path = default_config
+    else:
+        default_path = PLUGIN_ROOT / "config" / "roles.default.json"
+    user_dir = os.environ.get("AGY_FLEET_USER_CONFIG_DIR", "~/.gemini/config/agy-fleet")
+    paths = {
+        "default": _absolute_path(default_path, "default"),
+        "user": _absolute_path(user_dir, "user") / "roles.json",
+        "project": root / ".agents" / "agy-fleet" / "roles.json",
+    }
+    bindings = {}
+    for layer, path in paths.items():
+        project = layer == "project"
+        for role_id, value in _read_layer(path, layer, root if project else None).items():
+            location = f"{layer}: {path}: $"
+            if not ROLE_ID.fullmatch(role_id):
+                raise ConfigError(f"{location}: invalid role ID; {MIGRATE}")
+            location += f".{role_id}"
+            if project and isinstance(bindings.get(role_id), dict):
+                raise ConfigError(f"{location}: project cannot override a trusted CLI binding")
+            if value is None:
+                bindings.pop(role_id, None)
                 continue
-            matches = self._slot_matches(slot, target)
-            if len(matches) > 1:
-                source = self.latest_source(path, *((registry, target) for registry in registries))
-                self.invalid(
-                    path,
-                    f"ambiguous target {target!r}: exists in both roles and reviews",
-                    source,
-                )
-            if not matches:
-                source = self.latest_source(
-                    path,
-                    *((registry, target) for registry in registries if (registry, target) in self.origins),
-                )
-                self.invalid(path, f"target {target!r} is missing or disabled", source)
-            registry, entry = matches[0]
-            if registry == "roles" and require_readonly and not entry["readonly"]:
-                self.invalid(
-                    path,
-                    "slot requires a readonly role",
-                    self.latest_source(path, ("roles", target, "readonly")),
-                )
-
-    @staticmethod
-    def cli_role_summary(role_id, role):
-        cli_cfg = role["cli"]
-        return {
-            "id": role_id,
-            "provider": cli_cfg["provider"],
-            "binary": cli_cfg["binary"],
-            "readonly": role["readonly"],
-            "hasPreflight": cli_cfg.get("preflight") is not None,
-            "hasFallback": cli_cfg.get("fallback") is not None,
-        }
-
-    def cli_role_summaries(self):
-        return [
-            self.cli_role_summary(role_id, role)
-            for role_id, role in self.roles.items()
-            if role["mode"] == "cli"
-        ]
-
-    def selected_cli_roles(self, role_ids):
-        if not role_ids:
-            return self.cli_role_summaries(), None
-        entries = []
-        for role_id in dict.fromkeys(role_ids):
-            if role_id not in self.roles:
-                return None, role_id
-            role = self.roles[role_id]
-            cli_cfg = role.get("cli")
-            if cli_cfg is None or not cli_cfg.get("provider") or not cli_cfg.get("binary"):
-                self.invalid(("roles", role_id, "cli"), f"role {role_id!r} does not have a valid cli configuration")
-            entries.append(self.cli_role_summary(role_id, role))
-        return entries, None
-
-    def dump(self):
-        return dict(
-            schemaVersion=2,
-            pluginRoot=str(PLUGIN_ROOT),
-            sources=self.sources,
-            roles=self.roles,
-            reviews=self.reviews,
-            slots=self.slots,
-            cliRoles=self.cli_role_summaries(),
-        )
-
-    def _summary_slots(self):
-        result = {}
-        for slot in SLOT_POLICIES:
-            target = self.slots.get(slot)
-            if target is None:
-                result[slot] = {"kind": None, "target": None}
-                continue
-            registry, _ = self._slot_matches(slot, target)[0]
-            kind = "role" if registry == "roles" else "review"
-            result[slot] = {"kind": kind, "target": target}
-        return result
-
-    @staticmethod
-    def _summary_role(role):
-        entry = {
-            "mode": role["mode"],
-            "readonly": role["readonly"],
-            "workspace": role["workspace"],
-        }
-        if role.get("concurrentWorkspace") is not None:
-            entry["concurrentWorkspace"] = role["concurrentWorkspace"]
-        entry["effectiveProvider"] = role["effectiveProvider"]
-        entry["promptPath"] = role["promptPath"]
-        if role.get("skill") is not None:
-            entry["skill"] = role["skill"]
-        entry["requiresCliPreflight"] = role["requiresCliPreflight"]
-        native = role.get("native")
-        if native is not None:
-            entry["native"] = {
-                key: native[key]
-                for key in ("provider", "model", "lowQuotaFallback", "lowQuotaFallbackProvider")
-                if native.get(key) is not None
-            }
-        cli_cfg = role.get("cli")
-        if cli_cfg is not None:
-            compact_cli = {}
-            for field in ("provider", "binary", "outerModel", "outerLowQuotaFallback"):
-                if cli_cfg.get(field) is not None:
-                    compact_cli[field] = cli_cfg[field]
-            for flag in NATIVE_FALLBACK_FLAGS:
-                if flag in cli_cfg:
-                    compact_cli[flag] = cli_cfg[flag]
-            compact_cli["hasFallback"] = cli_cfg.get("fallback") is not None
-            for variant in CLI_VARIANTS:
-                variant_cfg = cli_cfg.get(variant)
-                if variant_cfg is None:
-                    continue
-                overrides = {
-                    field: variant_cfg.get(field)
-                    for field in ("provider", "binary", "outerModel", "outerLowQuotaFallback")
-                    if variant_cfg.get(field) != cli_cfg.get(field)
-                }
-                if overrides:
-                    compact_cli[variant] = overrides
-            entry["cli"] = compact_cli
-        return entry
-
-    @staticmethod
-    def _summary_review(review):
-        entry = {
-            "members": review["members"],
-            "distinctProviders": review["distinctProviders"],
-            "requireDistinctProviders": review.get("requireDistinctProviders"),
-            "minDistinctProviders": review["minDistinctProviders"],
-            "allowSameProviderFallback": review.get("allowSameProviderFallback"),
-            "onMissingProvider": review.get("onMissingProvider"),
-            "onIncomplete": review.get("onIncomplete"),
-        }
-        if review.get("maxRounds") is not None:
-            entry["maxRounds"] = review["maxRounds"]
-        entry["requiresCliPreflight"] = review["requiresCliPreflight"]
-        entry["cliRoles"] = review["cliRoles"]
-        return entry
-
-    def summary(self):
-        return dict(
-            schemaVersion=2,
-            pluginRoot=str(PLUGIN_ROOT),
-            sources=self.sources,
-            slots=self._summary_slots(),
-            roles={role_id: self._summary_role(role) for role_id, role in self.roles.items()},
-            reviews={review_id: self._summary_review(review) for review_id, review in self.reviews.items()},
-            cliRoles=self.cli_role_summaries(),
-        )
-
-    @staticmethod
-    def _escape_summary_scalar(value):
-        text = str(value)
-        out = []
-        for ch in text:
-            if ch == "\n":
-                out.append("\\n")
-            elif ch == "\r":
-                out.append("\\r")
-            elif ch == "\t":
-                out.append("\\t")
-            elif ord(ch) < 32 or ord(ch) == 127 or ch in ("\u0085", "\u2028", "\u2029"):
-                out.append(f"\\u{ord(ch):04x}" if ch in ("\u0085", "\u2028", "\u2029") else f"\\x{ord(ch):02x}")
+            if isinstance(value, str):
+                provider, _, model = value.partition("/")
+                if not PROVIDER.fullmatch(provider) or not MODEL.fullmatch(model):
+                    raise ConfigError(f"{location}: expected 'provider/host-model-id'")
+            elif project:
+                raise ConfigError(f"{location}: project permits only Native strings or null; {MIGRATE}")
+            elif not isinstance(value, dict):
+                raise ConfigError(f"{location}: {MIGRATE}")
+            elif not role_id.startswith(("worker-", "reviewer-")):
+                raise ConfigError(f"{location}: CLI objects require a worker-* or reviewer-* role; {MIGRATE}")
             else:
-                out.append(ch)
-        return "".join(out)
-
-    def summary_text(self):
-        esc = self._escape_summary_scalar
-        data = self.summary()
-        lines = [
-            f"pluginRoot: {esc(data['pluginRoot'])}",
-            "sources: " + " ".join(f"{esc(k)}={esc(v) if v else 'none'}" for k, v in data["sources"].items()),
-            "slots: " + " ".join(
-                f"{esc(slot)}={esc(info['kind'])}:{esc(info['target'])}"
-                if info["target"] is not None
-                else f"{esc(slot)}=none"
-                for slot, info in data["slots"].items()
-            ),
-            "roles:",
-        ]
-        for role_id, role in data["roles"].items():
-            parts = [
-                f"mode={esc(role['mode'])}",
-                f"ro={str(role['readonly']).lower()}",
-                f"ws={esc(role['workspace'])}",
-            ]
-            if "concurrentWorkspace" in role:
-                parts.append(f"cws={esc(role['concurrentWorkspace'])}")
-            parts.append(f"provider={esc(role['effectiveProvider'])}")
-            if role["requiresCliPreflight"]:
-                parts.append("preflight=true")
-            native = role.get("native")
-            if native is not None:
-                if role["mode"] == "cli" and native.get("provider"):
-                    parts.append(f"nativeProvider={esc(native['provider'])}")
-                parts.append(f"model={esc(native['model'])}")
-                if native.get("lowQuotaFallback"):
-                    parts.append(f"fallback={esc(native['lowQuotaFallback'])}")
-                if native.get("lowQuotaFallbackProvider"):
-                    parts.append(f"fallbackProvider={esc(native['lowQuotaFallbackProvider'])}")
-            cli_cfg = role.get("cli")
-            if cli_cfg is not None:
-                cli_parts = []
-                if "provider" in cli_cfg:
-                    cli_parts.append(f"provider={esc(cli_cfg['provider'])}")
-                if "binary" in cli_cfg:
-                    cli_parts.append(f"bin={esc(cli_cfg['binary'])}")
-                if "outerModel" in cli_cfg:
-                    cli_parts.append(f"outer={esc(cli_cfg['outerModel'])}")
-                if "outerLowQuotaFallback" in cli_cfg:
-                    cli_parts.append(f"outerFallback={esc(cli_cfg['outerLowQuotaFallback'])}")
-                if "fallbackToNativeOnPreflightFail" in cli_cfg:
-                    cli_parts.append(
-                        f"nativeOnPreflightFail={str(cli_cfg['fallbackToNativeOnPreflightFail']).lower()}"
-                    )
-                if "fallbackToNativeOnTransientFailure" in cli_cfg:
-                    cli_parts.append(
-                        f"nativeOnTransientFail={str(cli_cfg['fallbackToNativeOnTransientFailure']).lower()}"
-                    )
-                cli_parts.append(f"fallback={str(cli_cfg['hasFallback']).lower()}")
-                for variant in CLI_VARIANTS:
-                    if variant in cli_cfg:
-                        overrides = cli_cfg[variant]
-                        if "provider" in overrides:
-                            val = overrides["provider"]
-                            cli_parts.append(f"{variant}Provider={esc(val) if val is not None else 'none'}")
-                        if "binary" in overrides:
-                            val = overrides["binary"]
-                            cli_parts.append(f"{variant}Bin={esc(val) if val is not None else 'none'}")
-                        if "outerModel" in overrides:
-                            val = overrides["outerModel"]
-                            cli_parts.append(f"{variant}Outer={esc(val) if val is not None else 'none'}")
-                        if "outerLowQuotaFallback" in overrides:
-                            val = overrides["outerLowQuotaFallback"]
-                            cli_parts.append(f"{variant}OuterFallback={esc(val) if val is not None else 'none'}")
-                parts.append("cli[" + " ".join(cli_parts) + "]")
-            if "skill" in role:
-                parts.append(f"skill={esc(role['skill'])}")
-            if role["promptPath"] is not None:
-                parts.append(f"prompt={esc(role['promptPath'])}")
-            lines.append(f"- {esc(role_id)}: " + " ".join(parts))
-        lines.append("reviews:")
-        for review_id, review in data["reviews"].items():
-            parts = [
-                f"members={','.join(esc(m) for m in review['members'])}",
-                f"providers={','.join(esc(p) for p in review['distinctProviders'])}",
-                f"distinct={str(bool(review['requireDistinctProviders'])).lower()}",
-                f"min={review['minDistinctProviders']}",
-                f"sameFallback={str(bool(review['allowSameProviderFallback'])).lower()}",
-                f"onMissing={esc(review['onMissingProvider']) if review['onMissingProvider'] else 'none'}",
-                f"onIncomplete={esc(review['onIncomplete']) if review['onIncomplete'] else 'none'}",
-            ]
-            if "maxRounds" in review:
-                parts.append(f"maxRounds={review['maxRounds']}")
-            parts.append(f"preflight={str(review['requiresCliPreflight']).lower()}")
-            parts.append(f"cliRoles={','.join(esc(r) for r in review['cliRoles']) or 'none'}")
-            lines.append(f"- {esc(review_id)}: " + " ".join(parts))
-        return "\n".join(lines) + "\n"
+                _validate_cli(value, location, readonly=role_id.startswith("reviewer-"))
+            bindings[role_id] = value
+    return bindings
 
 
-def parse_args():
+def resolve(bindings: dict[str, str | dict], role_id: str) -> dict:
+    """Return dispatch metadata only, never CLI execution parameters."""
+    match = ROLE_ID.fullmatch(role_id)
+    if not match:
+        raise ConfigError("invalid role ID")
+    if role_id not in bindings:
+        raise UnavailableRole(f"role {role_id} is missing or disabled")
+    base = match[1]
+    value = bindings[role_id]
+    result = {"id": role_id, "readonly": base != "worker"}
+    if isinstance(value, str):
+        provider, model = value.split("/", 1)
+        result.update(mode="native", model=model, provider=provider)
+    else:
+        result.update(mode="cli", model=value["outerModel"], provider=value["provider"])
+    if base == "monitor":
+        result["skill"] = "swarm_monitor"
+    else:
+        prompt = PLUGIN_ROOT / "agents" / f"{base}.md"
+        try:
+            exists = prompt.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            raise ConfigError(f"plugin: {prompt}: static agent prompt is missing or inaccessible")
+        result["promptPath"] = str(prompt)
+    return result
+
+
+def summary_text(bindings: dict[str, str | dict]) -> str:
+    lines = []
+    for role in BASE_ROLES:
+        binding = bindings.get(role)
+        value = binding if isinstance(binding, str) else "missing or disabled"
+        lines.append(f"- {role}: {value}\n")
+    return "".join(lines)
+
+
+def main() -> int:
     cli = argparse.ArgumentParser(prog="resolve-roles.sh", allow_abbrev=False)
-    cli.add_argument("--cwd", default=os.getcwd(), metavar="DIR")
-    cli.add_argument("--user-config-dir", metavar="DIR")
-    cli.add_argument("--no-user-config", action="store_true")
-    cli.add_argument("--project-config-dir", metavar="DIR")
-    cli.add_argument("--no-project-config", action="store_true")
-    cli.add_argument("--default-config", metavar="FILE")
-    cli.add_argument("--allow-project-cli", action="store_true")
+    cli.add_argument("--cwd", default=".", metavar="DIR")
     commands = cli.add_subparsers(dest="command", required=True)
-    commands.add_parser("validate")
-    commands.add_parser("dump")
-    summary_parser = commands.add_parser("summary", allow_abbrev=False)
-    summary_parser.add_argument("--format", choices=("json", "text"), default="json")
-    for command, name in [("role", "ROLE_ID"), ("slot", "SLOT_NAME"), ("review", "REVIEW_ID")]:
-        commands.add_parser(command).add_argument("name", metavar=name)
-    cli_roles = commands.add_parser("cli-roles", allow_abbrev=False)
-    cli_roles.add_argument("--format", choices=("json", "lines"), default="json")
-    cli_roles.add_argument("roles", nargs="*", metavar="ROLE_ID")
-    return cli.parse_args()
+    commands.add_parser("validate", allow_abbrev=False)
+    summary = commands.add_parser("summary", allow_abbrev=False)
+    summary.add_argument("--format", choices=("text",), default="text")
+    commands.add_parser("role", allow_abbrev=False).add_argument("role_id", metavar="ID")
+    args = cli.parse_args()
 
-
-def cli_roles_output(entries, output_format):
-    if output_format == "lines":
-        return "".join(entry["id"] + "\n" for entry in entries)
-    return json_output(entries)
-
-
-def json_output(value):
-    return json.dumps(value, separators=(",", ":")) + "\n"
-
-
-def main():
-    args = parse_args()
     try:
-        resolver = Resolver(args)
-        command = args.command
-        if command == "cli-roles":
-            entries, missing = resolver.selected_cli_roles(args.roles)
-            if missing is not None:
-                print(f"role {missing!r} is missing or disabled", file=sys.stderr)
-                return 3
-            output = cli_roles_output(entries, args.format)
-        elif command == "dump":
-            output = json_output(resolver.dump())
-        elif command == "summary":
-            output = resolver.summary_text() if args.format == "text" else json_output(resolver.summary())
-        elif command == "validate":
-            output = json_output(dict(
-                ok=True,
-                sources=resolver.sources,
-                roleCount=len(resolver.roles),
-                reviewCount=len(resolver.reviews),
-                cliRoleCount=sum(1 for role in resolver.roles.values() if role["mode"] == "cli"),
-            ))
+        bindings = load(args.cwd)
+        if args.command == "summary":
+            sys.stdout.write(summary_text(bindings))
         else:
-            name = args.name
-            if command == "slot":
-                result = resolver.resolve_slot(name)
-            else:
-                registry = resolver.roles if command == "role" else resolver.reviews
-                result = registry.get(name)
-            if result is None:
-                print(f"{command} {name!r} is missing or disabled", file=sys.stderr)
-                return 3
-            output = json_output(result)
+            result = resolve(bindings, args.role_id) if args.command == "role" else {"ok": True}
+            print(json.dumps(result, separators=(",", ":")))
+    except UnavailableRole as error:
+        print(error, file=sys.stderr)
+        return EXIT_UNAVAILABLE_ROLE
     except ConfigError as error:
         print(error, file=sys.stderr)
-        return 1
-    sys.stdout.write(output)
+        return EXIT_CONFIG_ERROR
     return 0
 
 

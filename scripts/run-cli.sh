@@ -1,6 +1,15 @@
 #!/bin/bash
 
-if ! command -v python3 >/dev/null 2>&1; then
+# Do not load the interpreter or wrapper helpers from relative PATH entries.
+remaining=${PATH-}:
+safe_path=
+while [[ -n $remaining ]]; do
+    entry=${remaining%%:*}
+    remaining=${remaining#*:}
+    [[ $entry == /* ]] && safe_path=${safe_path:+$safe_path:}$entry
+done
+export PATH=$safe_path
+if [[ -z $PATH ]] || ! command -v python3 >/dev/null 2>&1; then
     printf '%s\n' 'run-cli.sh: python3 is required' >&2
     exit 127
 fi

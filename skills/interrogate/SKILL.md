@@ -17,13 +17,11 @@ disable-model-invocation: true
 ## 2. 隔离对抗（Challenge）
 
 - 让对抗者独立检查同一快照和意图。使用只读环境或隔离临时副本、worktree。隔离环境须拷入范围内的未提交变更。
-- 顶层按 [`swarm-addon`](../../rules/swarm-addon.md) 第二节定位 `<PLUGIN_ROOT>`，运行 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> slot interrogate` 解析 `slots.interrogate`，并按返回的 `kind` 分支：
-  - `kind == "review"`：使用 `review.memberRoles` 中的只读成员；`review.requiresCliPreflight` 为真时运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd '<WORKDIR>' --review <review.id>`（或对 `review.cliRoles` 逐个传 `--role <id>`；不可将槽位名 `interrogate` 直接传给 `--review`）。
-  - `kind == "role"`：直接派发单个只读 `role`（无 `review.memberRoles` / `review.onIncomplete`）；`role.requiresCliPreflight` 为真时传 `--role <role.id>` 预检；若需要异构覆盖，按协调手册标 `未审完:` 或 `block`。
-  - 两种情况均在 brief 中附非空的 `promptPath` 并要求先读，按成员的 `mode` 派发（`native` 取 `native.model`；`cli` 取 `cli.outerModel` 并在 brief 写明 `执行模式: CLI`、`ROLE_ID` 与 `PLUGIN_ROOT`）。
+- 顶层按 [`swarm-addon`](../../rules/swarm-addon.md) `角色与派发` 定位 `<PLUGIN_ROOT>`，用 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> role <id>` 解析只读成员。默认只派 `reviewer`；用户显式指定角色时按 ID 逐个解析，要求多家时按实际 `provider` 核对覆盖（CLI 按内层提供商计）。
+- 仅对拟派 CLI 角色运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd <WORKDIR> --role <id>`。按解析的 `mode`、`model` 派发，brief 附 `promptPath`（及适用技能路径）并要求先读；CLI 写明 `执行模式: CLI`、`ROLE_ID`、绝对 `PLUGIN_ROOT`、`WORKDIR`、`promptPath` 与 `scripts/CLI.md` 绝对路径（详见 [CLI 操作说明](../../scripts/CLI.md)）。
 - 成员在任何目录（包括隔离副本和 worktree）都严格只读。禁止落盘脚本、测试夹具或临时产物，只执行无写入副作用的只读检查命令。确需落盘时，由具备写入授权的角色在隔离环境预先准备。
-- 槽位不可用时，报告未覆盖的审查。`kind == "review"` 时，成员不可用或低配额导致缺家按 `review.onMissingProvider`，成员失败或证据不全按 `review.onIncomplete`，回退须遵守 `review.allowSameProviderFallback` 和提供商数量门槛；`kind == "role"` 时无 `review.onIncomplete`，单成员失败或缺失异构覆盖时直接标 `未审完:` 并报告原因。按协调手册第五节报告 `未审完:`，严禁静默替换或按完整审查放行。Swarm 仅由顶层 Coordinator 派发，成员只完成自身审查并交回 Coordinator。
-- 单机已派发成员（如 `invoke_subagent` 子代理或 `run_workflow` 步骤）只在当前上下文内完成对抗验证并回报调用方，禁止二次派活。顶层已获调用授权且宿主能按解析配置派发时，可用 `invoke_subagent` 在隔离副本或 worktree 中独立挑战，例如分别检查边界输入、状态一致性和回归。无法独立调用时分视角检查，如实说明来源和缺失的异构覆盖。
+- 角色不可用、预检或审查失败、证据不全或未达要求的提供商覆盖时，标 `未审完:` 并报告缺项与原因；严禁静默替换或按完整审查放行。Swarm 仅由顶层 Coordinator 派发，成员只完成自身审查并交回 Coordinator。
+- 单机已派发成员（如 `invoke_subagent` 子代理或 `run_workflow` 步骤）只在当前上下文内完成对抗验证并回报调用方，禁止二次派活。顶层已获调用授权且宿主能按解析配置派发时，可用 `invoke_subagent` 在隔离副本或 worktree 中独立挑战，例如分别检查边界输入、状态一致性和回归。无法独立调用时分视角检查，如实说明来源与缺失的独立审查覆盖。
 - 每位对抗者须在自身权限内实际运行测试、复现脚本或检查命令举证。每项只交标题、精确命令、实际输出和意图期望。
 
 ## 3. 复跑验真（Verify）

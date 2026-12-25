@@ -2,1393 +2,365 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "scripts" / "resolve-roles.sh"
+SCRIPT = ROOT / "scripts" / "resolve-roles.sh"
+DEFAULTS = ROOT / "config" / "roles.default.json"
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import resolve_roles
+from resolve_roles import ConfigError, load, resolve, summary_text
 
 
-def custom_cli_role(
-    *,
-    provider="pi-ai",
-    binary="pi",
-    prompt_input="arg",
-    outer_model="gemini-4-hydrogen-low",
-    **extra,
-):
-    cfg = {
-        "provider": provider,
-        "binary": binary,
-        "promptInput": prompt_input,
-        "outerModel": outer_model,
-    }
-    cfg.update(extra)
-    return {
-        "readonly": False,
-        "workspace": "inherit",
-        "prompt": None,
-        "mode": "cli",
-        "cli": cfg,
-    }
-
-
-class ResolveRolesTest(unittest.TestCase):
+class ResolveRolesTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(CLI.is_file(), "scripts/resolve-roles.sh has not been implemented")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name).resolve()
-        self.home = self.base / "home"
-        self.user_dir = self.home / ".gemini" / "config" / "agy-fleet"
-        self.repo = self.home / "project"
-        self.project_dir = self.repo / ".agents" / "agy-fleet"
-        self.repo.mkdir(parents=True)
-        self.user_config = self.user_dir / "roles.json"
-        self.project_config = self.project_dir / "roles.json"
-        self.env = dict(
-            os.environ,
-            HOME=str(self.home),
-            AGY_FLEET_USER_CONFIG_DIR="",
-            AGY_FLEET_PROJECT_CONFIG_DIR="",
-            PYTHONDONTWRITEBYTECODE="1",
-        )
-        self.env.pop("AGY_FLEET_DEFAULT_CONFIG", None)
-        self.env.pop("AGY_FLEET_ALLOW_PROJECT_CLI", None)
+        self.tmp = Path(temp.name).resolve()
+        self.repo = self.tmp / "repo"
+        (self.repo / ".git").mkdir(parents=True)
+        self.project = self.repo / ".agents" / "agy-fleet" / "roles.json"
+        self.user = self.tmp / "user" / "roles.json"
+        self.default = self.tmp / "defaults.json"
+        self.env = {**os.environ, "AGY_FLEET_DEFAULT_CONFIG": str(self.default),
+                    "AGY_FLEET_USER_CONFIG_DIR": str(self.user.parent)}
+        self.write(self.default, {"worker": "google/original", "worker-tool": self.cli()})
 
-    def invoke(self, *args, env=None, cwd=None, executable=CLI):
-        return subprocess.run(
-            [str(executable), *map(str, args)],
-            cwd=self.repo if cwd is None else cwd,
-            env=self.env if env is None else env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    @staticmethod
+    def cli(**overrides):
+        return {"provider": "openai", "binary": "tool", "args": [], "outerModel": "host-low", **overrides}
 
-    def success(self, *args, **kwargs):
-        result = self.invoke(*args, **kwargs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "")
-        return json.loads(result.stdout)
-
-    def failure(self, result, code, *details):
-        self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
-        self.assertEqual(result.stdout, "")
-        self.assertTrue(result.stderr)
-        for detail in details:
-            self.assertIn(str(detail), result.stderr)
-
-    def write(self, path, contents):
+    @staticmethod
+    def write(path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(contents, encoding="utf-8")
-        return path
+        path.write_text(json.dumps(value), encoding="utf-8")
 
-    def config(self, path, contents):
-        return self.write(path, json.dumps(contents))
+    def bindings(self, cwd=None):
+        with patch.dict(os.environ, self.env, clear=True):
+            return load(cwd if cwd is not None else self.repo)
 
-    def override(self, contents, *args):
-        self.config(self.project_config, contents)
-        return self.invoke("--project-config-dir", self.project_dir, *args)
+    def invoke(self, *args, script=SCRIPT, pass_cwd=True):
+        cwd_args = ["--cwd", str(self.repo)] if pass_cwd else []
+        return subprocess.run([str(script), *cwd_args, *args], cwd=self.tmp,
+                              env=self.env, text=True, capture_output=True)
 
-    def invalid(self, contents, *details):
-        self.failure(self.override(contents, "validate"), 1, "project", self.project_config, *details)
+    def test_shipped_defaults_and_static_assets(self):
+        self.env.pop("AGY_FLEET_DEFAULT_CONFIG")
+        self.env.pop("AGY_FLEET_USER_CONFIG_DIR")
+        self.env["HOME"] = str(self.tmp / "unused-home")
+        bindings = self.bindings()
+        native = {
+            "scout": "google/gemini-helium-medium", "plan": "google/gemini-4-neon-xhigh",
+            "worker": "google/gemini-helium-high", "reviewer": "google/gemini-4-neon-xhigh",
+            "monitor": "google/gemini-helium-low", "reviewer-claude": "anthropic/claude-opus-5-5-high",
+        }
+        self.assertEqual(set(bindings), set(native) | {"worker-codex", "reviewer-codex"})
+        for role, binding in native.items():
+            with self.subTest(role=role):
+                provider, model = binding.split("/")
+                base = role.split("-")[0]
+                asset = ({"skill": "swarm_monitor"} if base == "monitor" else
+                         {"promptPath": str(ROOT / "agents" / f"{base}.md")})
+                self.assertEqual(bindings[role], binding)
+                self.assertEqual(resolve(bindings, role), {"id": role, "mode": "native", "model": model,
+                                 "provider": provider, "readonly": base != "worker", **asset})
+                if base != "monitor":
+                    self.assertTrue(Path(asset["promptPath"]).is_file())
+        for role, sandbox, model in (("worker-codex", "workspace-write", "gpt-6.2-sol"),
+                                     ("reviewer-codex", "read-only", "gpt-6.2-astra")):
+            self.assertEqual(bindings[role]["binary"], "codex")
+            self.assertIn(sandbox, bindings[role]["args"])
+            self.assertIn(model, bindings[role]["args"])
+            self.assertEqual(resolve(bindings, role)["readonly"], sandbox == "read-only")
+        self.assertEqual(self.invoke("validate").returncode, 0)
+        self.assertTrue(DEFAULTS.is_file())
 
-    def invalid_user(self, contents, *details):
-        self.config(self.user_config, contents)
-        self.failure(
-            self.invoke("--user-config-dir", self.user_dir, "validate"),
-            1, "user", self.user_config, *details,
-        )
-
-    def role(self, role_id, **fields):
-        return {"roles": {role_id: fields}}
-
-    def test_builtin_commands_and_schema_v2_defaults(self):
-        result = self.success("validate")
-        self.assertEqual(result, {
-            "ok": True,
-            "sources": {
-                "default": str(ROOT / "config" / "roles.default.json"),
-                "user": None,
-                "project": None,
-            },
-            "roleCount": 7,
-            "reviewCount": 2,
-            "cliRoleCount": 1,
+    def test_layer_replacement_and_raw_cli_contract(self):
+        self.write(self.default, {"worker": "google/default", "worker-tool": self.cli(env={"TOKEN": "old"})})
+        tool = self.cli(binary="{pluginRoot}/scripts/tool", args=["--cwd", "{workdir}", ""],
+                        promptInput="arg", promptPrefixArgs=["--prompt"], nonGitArgs=[],
+                        extraDirArgs=["--add-dir", "{dir}"], timeoutSeconds=7,
+                        preflight={"command": ["{binary}", "status"], "outputContains": "ok",
+                                   "env": {"TOKEN": "new"}, "timeoutSeconds": 2})
+        self.write(self.user, {"worker": "google/user", "worker-tool": tool})
+        self.write(self.project, {"worker": "anthropic/project", "plan-fast": "google/model.v1:high"})
+        bindings = self.bindings()
+        self.assertEqual(bindings, {"worker": "anthropic/project", "worker-tool": tool,
+                                    "plan-fast": "google/model.v1:high"})
+        self.assertEqual(resolve(bindings, "worker-tool"), {
+            "id": "worker-tool", "mode": "cli", "model": "host-low", "provider": "openai",
+            "readonly": False, "promptPath": str(ROOT / "agents" / "worker.md"),
         })
-        dump = self.success("dump")
-        self.assertEqual(dump["schemaVersion"], 2)
-        self.assertEqual(dump["pluginRoot"], str(ROOT))
-        self.assertEqual(dump["sources"], result["sources"])
-        self.assertEqual(list(dump["roles"]), [
-            "scout", "plan", "worker", "reviewer-gemini",
-            "reviewer-claude", "reviewer-codex", "monitor",
-        ])
-        self.assertEqual(dump["slots"], {
-            "recon": "scout", "plan": "plan", "implement": "worker",
-            "monitor": "monitor", "review": "default", "interrogate": "default",
-            "council": "council",
-        })
-        self.assertEqual(dump["cliRoles"], [
-            {
-                "id": "reviewer-codex",
-                "provider": "openai",
-                "binary": "codex",
-                "readonly": True,
-                "hasPreflight": True,
-                "hasFallback": False,
-            },
-        ])
-        for role_id in ("worker", "reviewer-codex"):
-            cli = dump["roles"][role_id]["cli"]
-            self.assertIsNone(cli["fallback"])
-        worker = self.success("role", "worker")
-        self.assertEqual(worker, dump["roles"]["worker"])
-        self.assertEqual(worker["id"], "worker")
-        self.assertEqual(worker["mode"], "native")
-        self.assertEqual(worker["effectiveProvider"], "google")
-        self.assertFalse(worker["requiresCliPreflight"])
-        self.assertEqual(worker["native"]["model"], "gemini-helium-high")
-        self.assertEqual(worker["cli"]["outerModel"], "gemini-4-hydrogen-low")
-        self.assertEqual(worker["cli"]["timeoutSeconds"], 600)
-        self.assertEqual(worker["cli"]["preflight"]["timeoutSeconds"], 30)
-        self.assertEqual(worker["cli"]["preflight"]["env"], {})
-        self.assertEqual(worker["cli"]["env"], {})
-        self.assertEqual(worker["cli"]["promptPrefixArgs"], [])
-        self.assertEqual(worker["promptPath"], str(ROOT / "agents" / "worker.md"))
-        self.assertEqual(worker["promptSource"], "default")
-        self.assertEqual(self.success("slot", "implement"), {
-            "slot": "implement", "kind": "role", "target": "worker", "role": worker,
-        })
-        self.assertEqual(dump["roles"]["scout"]["native"]["model"], "gemini-helium-medium")
-        monitor = dump["roles"]["monitor"]
-        self.assertEqual(monitor["skill"], "swarm_monitor")
-        self.assertEqual(monitor["native"]["model"], "gemini-helium-low")
-        self.assertEqual(self.success("slot", "monitor"), {
-            "slot": "monitor", "kind": "role", "target": "monitor", "role": monitor,
-        })
+        self.assertEqual(resolve(bindings, "plan-fast")["promptPath"], str(ROOT / "agents" / "plan.md"))
+        self.write(self.user, {"worker-tool": "local/new-model"})
+        self.assertEqual(resolve(self.bindings(), "worker-tool")["mode"], "native")
 
-        for name, providers, cli_roles in [
-            ("default", ["google", "anthropic"], []),
-            ("council", ["openai", "google", "anthropic"], ["reviewer-codex"]),
-        ]:
-            with self.subTest(review=name):
-                review = self.success("review", name)
-                self.assertEqual(review["id"], name)
-                self.assertEqual(review["distinctProviders"], providers)
-                self.assertEqual(review["requiresCliPreflight"], bool(cli_roles))
-                self.assertEqual(review["cliRoles"], cli_roles)
-                self.assertEqual(review["memberRoles"], [dump["roles"][member] for member in review["members"]])
+    def test_null_disables_and_summary_has_only_base_roles(self):
+        self.write(self.user, {"worker-tool": None, "reviewer-tool": self.cli(env={"TOKEN": "private"}),
+                               "plan": "google/plan"})
+        self.write(self.project, {"worker": None, "scout": "google/fast", "scout-fast": "google/variant"})
+        bindings = self.bindings()
+        self.assertNotIn("worker", bindings)
+        self.assertNotIn("worker-tool", bindings)
+        self.assertIn("reviewer-tool", bindings)
+        with self.assertRaisesRegex(ConfigError, "missing or disabled"):
+            resolve(bindings, "worker")
+        expected = ("- scout: google/fast\n- plan: google/plan\n- worker: missing or disabled\n"
+                    "- reviewer: missing or disabled\n- monitor: missing or disabled\n")
+        self.assertEqual(summary_text(bindings), expected)
+        for args in (("summary",), ("summary", "--format", "text")):
+            result = self.invoke(*args)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, ""))
 
-        council = self.success("review", "council")
-        self.assertEqual(self.success("slot", "council"), {
-            "slot": "council", "kind": "review", "target": "council", "review": council,
-        })
-        self.assertEqual(council["maxRounds"], 3)
+    def test_project_may_not_supply_commands_prompts_or_override_cli(self):
+        fake_prompt = self.project.parent / "agents" / "worker.md"
+        fake_prompt.parent.mkdir(parents=True)
+        fake_prompt.write_text("not a trusted prompt", encoding="utf-8")
+        self.write(self.project, {"worker": "google/project"})
+        self.assertEqual(resolve(self.bindings(), "worker")["promptPath"], str(ROOT / "agents" / "worker.md"))
+        for value, error in (({"worker-other": self.cli(binary="do-not-leak")}, "only Native"),
+                             ({"scout": {"prompt": "do-not-leak"}}, "only Native"),
+                             ({"worker-tool": "google/replacement"}, "cannot override"),
+                             ({"worker-tool": None}, "cannot override")):
+            with self.subTest(error=error, role=next(iter(value))):
+                self.write(self.project, value)
+                result = self.invoke("validate")
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn(str(self.project), result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertNotIn("do-not-leak", result.stderr)
 
-    def test_v1_migration_errors(self):
-        self.invalid({"schemaVersion": 1}, "$.schemaVersion", "schemaVersion 2", "cli")
-        self.invalid(self.role("worker", mode="codex"), "$.roles.worker.mode", "cli")
-        self.invalid(self.role("worker", codex={"provider": "openai"}), "$.roles.worker.codex", "cli")
-        self.invalid({"slots": {"codexReview": "council"}}, "$.slots.codexReview", "schemaVersion 2")
-        self.invalid({"slots": {"coordinator": "coordinator"}}, "$.slots.coordinator", "removed")
+    def test_project_symlink_cannot_read_outside_root(self):
+        self.write(self.user, {"scout": "google/would-leak"})
+        self.project.parent.mkdir(parents=True)
+        self.project.symlink_to(self.user)
+        with self.assertRaisesRegex(ConfigError, "project config must stay within the repository"):
+            self.bindings()
 
-    def test_custom_pi_and_omp_cli_roles_and_normalization(self):
-        self.config(self.user_config, {
-            "roles": {
-                "pi-worker": custom_cli_role(
-                    provider="anthropic",
-                    binary="pi",
-                    prompt_input="arg",
-                    promptPrefixArgs=["-p"],
-                    args=["--print", "--cwd", "{workdir}"],
-                    extraDirArgs=["--add-dir", "{dir}"],
-                    env={"PI_TELEMETRY": "0"},
-                ),
-                "omp-worker": custom_cli_role(
-                    provider="openai",
-                    binary="/opt/omp/bin/omp",
-                    fallbackBinaries=["omp"],
-                    prompt_input="stdin",
-                    stdinArg="--stdin",
-                    nonGitArgs=["--no-git"],
-                    timeoutSeconds=120,
-                    preflight={
-                        "command": ["{binary}", "--version"],
-                        "outputContains": "omp",
-                        "env": {"OMP_CHECK": "1"},
-                        "timeoutSeconds": 10,
-                    },
-                ),
-            },
-        })
-        options = ("--user-config-dir", self.user_dir)
-        pi_role = self.success(*options, "role", "pi-worker")
-        self.assertEqual(pi_role["effectiveProvider"], "anthropic")
-        self.assertTrue(pi_role["requiresCliPreflight"])
-        self.assertEqual(pi_role["cli"]["fallbackBinaries"], [])
-        self.assertEqual(pi_role["cli"]["nonGitArgs"], [])
-        self.assertEqual(pi_role["cli"]["promptPrefixArgs"], ["-p"])
-        self.assertEqual(pi_role["cli"]["env"], {"PI_TELEMETRY": "0"})
-        self.assertEqual(pi_role["cli"]["timeoutSeconds"], 600)
-        self.assertIsNone(pi_role["cli"]["preflight"])
-        self.assertFalse(pi_role["cli"]["fallbackToNativeOnPreflightFail"])
-        self.assertFalse(pi_role["cli"]["fallbackToNativeOnTransientFailure"])
-
-        omp_role = self.success(*options, "role", "omp-worker")
-        self.assertEqual(omp_role["cli"]["timeoutSeconds"], 120)
-        self.assertEqual(omp_role["cli"]["preflight"], {
-            "command": ["{binary}", "--version"],
-            "outputContains": "omp",
-            "env": {"OMP_CHECK": "1"},
-            "timeoutSeconds": 10,
-        })
-
-        cli_roles = self.success(*options, "cli-roles")
-        self.assertEqual([entry["id"] for entry in cli_roles], ["reviewer-codex", "pi-worker", "omp-worker"])
-        self.assertFalse(cli_roles[1]["hasPreflight"])
-        self.assertTrue(cli_roles[2]["hasPreflight"])
-
-    def test_cli_roles_subcommand(self):
-        entries = self.success("cli-roles")
-        self.assertEqual([e["id"] for e in entries], ["reviewer-codex"])
-        lines = self.invoke("cli-roles", "--format", "lines")
-        self.assertEqual((lines.returncode, lines.stdout, lines.stderr), (0, "reviewer-codex\n", ""))
-
-        # Explicit selection: missing -> 3, native without cli -> 1, native with cli -> 0
-        self.failure(self.invoke("cli-roles", "missing"), 3, "missing")
-        self.failure(self.invoke("cli-roles", "scout"), 1, "scout", "cli")
-
-        self.config(self.project_config, {
-            "roles": {
-                "worker": {"mode": "native"},
-                "reviewer-codex": {"mode": "native", "native": {"provider": "test", "model": "m"}},
-            },
-        })
-        options = ("--project-config-dir", self.project_dir)
-        self.assertEqual(self.success(*options, "cli-roles"), [])
-        self.assertEqual([e["id"] for e in self.success(*options, "cli-roles", "worker")], ["worker"])
-
-    def test_removed_rework_fields_fail_validation(self):
-        self.invalid_user(
-            self.role("worker", native={"reworkModel": "gemini-4-neon-high"}),
-            "$.roles.worker.native.reworkModel",
-        )
-        self.invalid_user(
-            self.role("worker", cli={"rework": None}),
-            "$.roles.worker.cli.rework",
-        )
-        self.invalid_user(
-            self.role("worker", cli={"rework": {"args": ["--rework"]}}),
-            "$.roles.worker.cli.rework",
-        )
-
-    def test_config_merge_and_asset_priority(self):
-        user_prompt = self.write(self.user_dir / "agents" / "worker.md", "user")
-        project_prompt = self.write(self.project_dir / "agents" / "worker.md", "project")
-        self.config(self.user_config, {
-            "roles": {"worker": {"native": {"model": "user-model"}, "cli": {"args": ["--user"], "env": {"A": "1", "B": "2"}}}},
-            "reviews": {"default": {"members": ["reviewer-claude", "reviewer-gemini"]}},
-        })
-        self.config(self.project_config, {
-            "roles": {"worker": {"native": {"lowQuotaFallback": None}}},
-            "reviews": {"default": {"members": ["reviewer-gemini"], "minDistinctProviders": 1}},
-        })
-        options = ("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir)
-        result = self.success(*options, "dump")
-        worker = result["roles"]["worker"]
-        self.assertEqual(worker["native"]["model"], "user-model")
-        self.assertEqual(worker["native"]["provider"], "google")
-        self.assertIsNone(worker["native"]["lowQuotaFallback"])
-        self.assertEqual(worker["cli"]["args"], ["--user"])
-        self.assertEqual(worker["cli"]["env"], {"A": "1", "B": "2"})
-        self.assertEqual(result["reviews"]["default"]["members"], ["reviewer-gemini"])
-        self.assertEqual(result["sources"]["user"], str(self.user_config))
-        self.assertEqual(result["sources"]["project"], str(self.project_config))
-        self.assertEqual(worker["promptPath"], str(project_prompt))
-        self.assertEqual(worker["promptSource"], "project")
-        project_prompt.unlink()
-        worker = self.success(*options, "role", "worker")
-        self.assertEqual(worker["promptPath"], str(user_prompt))
-        self.assertEqual(worker["promptSource"], "user")
-
-    def test_null_deletion_recreation_and_named_nulls(self):
-        self.config(self.user_config, {
-            "roles": {"worker": None, "monitor": None}, "reviews": {"default": None, "council": None},
-        })
-        self.config(self.project_config, {
-            "roles": {"worker": {
-                "prompt": None, "readonly": False, "workspace": "inherit", "mode": "native",
-                "native": {"provider": "test", "model": "fresh"}, "cli": None,
-            }},
-            "reviews": {"default": {
-                "members": ["reviewer-gemini"], "minDistinctProviders": 1,
-                "requireDistinctProviders": True, "allowSameProviderFallback": True,
-            }},
-            "slots": {"monitor": None, "council": None},
-        })
-        options = ("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir)
-        dump = self.success(*options, "dump")
-        worker = dump["roles"]["worker"]
-        self.assertNotIn("description", worker)
-        self.assertNotIn("concurrentWorkspace", worker)
-        self.assertEqual(worker["native"], {"provider": "test", "model": "fresh"})
-        self.assertIsNone(worker["cli"])
-        self.assertIsNone(worker["promptPath"])
-        self.assertNotIn("description", dump["reviews"]["default"])
-        self.assertNotIn("onIncomplete", dump["reviews"]["default"])
-        for command, name in [("role", "monitor"), ("review", "council"), ("slot", "monitor"), ("slot", "council")]:
-            with self.subTest(command=command, name=name):
-                self.failure(self.invoke(*options, command, name), 3, name)
-
-    def test_config_env_flags_and_default_path_override(self):
-        self.config(self.user_config, self.role("scout", native={"model": "home"}))
-        self.config(self.project_config, self.role("plan", native={"model": "project"}))
-        default_env = {key: value for key, value in self.env.items() if not key.startswith("AGY_FLEET_")}
-        self.assertEqual(self.success("role", "scout", env=default_env)["native"]["model"], "home")
-        self.assertEqual(self.success("role", "plan", env=default_env)["native"]["model"], "project")
-        self.assertEqual(self.success("validate")["sources"]["user"], None)
-        override_user = self.base / "other-user"
-        self.config(override_user / "roles.json", self.role("scout", native={"model": "explicit"}))
-        override_project = self.base / "other-project"
-        self.config(override_project / "roles.json", self.role("plan", native={"model": "explicit-project"}))
-        env = dict(default_env, AGY_FLEET_USER_CONFIG_DIR=str(self.user_dir),
-                   AGY_FLEET_PROJECT_CONFIG_DIR=str(self.project_dir))
-        for option, directory, role, model in [
-            ("--user-config-dir", override_user, "scout", "explicit"),
-            ("--project-config-dir", override_project, "plan", "explicit-project"),
-        ]:
-            with self.subTest(option=option):
-                self.assertEqual(self.success(option, directory, "role", role, env=env)["native"]["model"], model)
-        for options in [
-            ("--no-user-config", "--no-project-config"),
-            ("--user-config-dir", "", "--project-config-dir", ""),
-        ]:
-            self.assertEqual(self.success(*options, "validate", env=env)["sources"], self.success("validate")["sources"])
-        default = self.base / "alternate.json"
-        config = json.loads((ROOT / "config" / "roles.default.json").read_text(encoding="utf-8"))
-        config["roles"]["worker"]["native"]["model"] = "alternate"
-        self.config(default, config)
-        alternate_env = dict(self.env, AGY_FLEET_DEFAULT_CONFIG=str(default))
-        worker = self.success("role", "worker", env=alternate_env)
-        self.assertEqual(worker["native"]["model"], "alternate")
-        self.assertEqual(worker["promptPath"], str(ROOT / "agents" / "worker.md"))
-        self.assertEqual(self.success("validate", env=alternate_env)["sources"]["default"], str(default))
-        self.assertEqual(
-            self.success("--default-config", default, "validate",
-                         env=dict(alternate_env, AGY_FLEET_DEFAULT_CONFIG="missing"))["sources"]["default"],
-            str(default),
-        )
-
-    def test_project_discovery_git_directory_and_git_file(self):
-        env = self.env.copy()
-        del env["AGY_FLEET_PROJECT_CONFIG_DIR"]
-        for git_file in [False, True]:
-            with self.subTest(git_file=git_file):
-                repo = self.repo / str(git_file)
-                nested = repo / "nested" / "deep"
-                nested.mkdir(parents=True)
-                if git_file:
-                    self.write(repo / ".git", "gitdir: elsewhere\n")
-                else:
-                    (repo / ".git").mkdir()
-                config = self.config(repo / ".agents" / "agy-fleet" / "roles.json", self.role("scout", native={"model": "root"}))
-                self.assertEqual(self.success("--cwd", nested, "validate", env=env)["sources"]["project"], str(config))
-                alias = self.base / ("alias-" + str(git_file))
-                alias.symlink_to(nested, target_is_directory=True)
-                self.assertEqual(self.success("--cwd", alias, "role", "scout", env=env)["native"]["model"], "root")
-                nearest = repo / "nested" / ".agents" / "agy-fleet"
-                self.config(nearest / "roles.json", self.role("scout", native={"model": "near"}))
-                self.assertEqual(self.success("role", "scout", env=env, cwd=nested)["native"]["model"], "near")
-
-    def test_non_git_probe_and_git_root_bound(self):
-        env = self.env.copy()
-        del env["AGY_FLEET_PROJECT_CONFIG_DIR"]
-        self.config(self.home / ".agents" / "agy-fleet" / "roles.json", self.role("scout", native={"model": "above"}))
-        self.config(self.project_config, self.role("scout", native={"model": "local"}))
+    def test_worktree_root_and_non_git_scope(self):
+        (self.repo / ".git").rmdir()
+        (self.repo / ".git").write_text("gitdir: ../metadata\n", encoding="utf-8")
         nested = self.repo / "nested"
-        nested.mkdir()
-        self.assertIsNone(self.success("--cwd", nested, "validate", env=env)["sources"]["project"])
-        self.assertEqual(self.success("--cwd", self.repo, "role", "scout", env=env)["native"]["model"], "local")
-        self.project_config.unlink()
-        (self.repo / ".git").mkdir()
-        self.assertIsNone(self.success("--cwd", nested, "validate", env=env)["sources"]["project"])
+        self.write(self.project, {"worker": "google/root"})
+        self.write(nested / ".agents" / "agy-fleet" / "roles.json", {"worker": "google/nested"})
+        alias = self.tmp / "alias"
+        alias.symlink_to(nested, target_is_directory=True)
+        self.assertEqual(self.bindings(str(alias))["worker"], "google/root")
+        (nested / ".git").mkdir()
+        self.assertEqual(self.bindings(alias)["worker"], "google/nested")
+        with self.assertRaisesRegex(ConfigError, "existing accessible directory"):
+            self.bindings(self.project)
+        outside = self.tmp / "not-a-repo" / "nested"
+        self.write(outside.parent / ".agents" / "agy-fleet" / "roles.json", {"worker": "google/ignored"})
+        outside.mkdir()
+        self.assertEqual(self.bindings(outside)["worker"], "google/original")
+        self.assertEqual(self.bindings(outside.parent)["worker"], "google/ignored")
 
-    def test_project_probe_prompt_only_ignores_templates(self):
-        env = self.env.copy()
-        del env["AGY_FLEET_PROJECT_CONFIG_DIR"]
-        (self.repo / ".git").mkdir()
-        nested = self.repo / "nested"
-        nested.mkdir()
-        self.config(self.project_config, self.role("worker", native={"model": "repo"}))
-        nearest = nested / ".agents" / "agy-fleet"
-        prompt = self.write(nearest / "agents" / "worker.md", "local prompt")
-        worker = self.success("--cwd", nested, "role", "worker", env=env)
-        self.assertEqual(worker["promptPath"], str(prompt))
-        self.assertEqual(worker["promptSource"], "project")
-        self.assertEqual(worker["native"]["model"], "gemini-helium-high")
-        prompt.unlink()
-        prompt.parent.rmdir()
-        self.write(nearest / "templates" / "codex" / "worker-codex.config.toml", "")
-        self.assertEqual(
-            self.success("--cwd", nested, "validate", env=env)["sources"]["project"],
-            str(self.project_config),
+    def test_legacy_documents_report_migration_without_rewriting(self):
+        for path, legacy in ((self.default, {"schemaVersion": 2, "roles": {}}),
+                             (self.user, {"roles": {"worker": {"mode": "cli", "binary": "secret"}}}),
+                             (self.project, {"schemaVersion": 1, "slots": {}})):
+            with self.subTest(path=path):
+                raw = json.dumps(legacy)
+                original = path.read_text(encoding="utf-8") if path.exists() else None
+                self.write(path, legacy)
+                result = self.invoke("summary")
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn(str(path), result.stderr)
+                self.assertIn("migrate to flat role bindings", result.stderr)
+                self.assertNotIn("secret", result.stderr)
+                self.assertEqual(path.read_text(encoding="utf-8"), raw)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_text(original, encoding="utf-8")
+
+    def test_invalid_json_duplicate_keys_and_invalid_bindings(self):
+        cases = (
+            ('{"worker":"google/a","worker":"google/b"}', "duplicate"),
+            ('{"worker-tool":{"env":{"SECRET_KEY":1,"SECRET_KEY":2}}}', "duplicate"),
+            ('{"worker": [}', "invalid JSON at line"),
+            ('{"worker": NaN}', "invalid JSON constant"),
+            ('[]', "expected a JSON object"),
+            ('{"SECRET_KEY":"a/b"}', "invalid role ID"),
+            ('{"worker":"not-a-model"}', "provider/host-model-id"),
+            ('{"worker":"x/y; echo hidden"}', "provider/host-model-id"),
+            ('{"worker":"x/y/z"}', "provider/host-model-id"),
+            ('{"worker":false}', "migrate to flat role bindings"),
+            (json.dumps({"plan-tool": self.cli()}), "CLI objects require"),
         )
+        self.user.parent.mkdir(parents=True)
+        for raw, error in cases:
+            with self.subTest(raw=raw):
+                self.user.write_text(raw, encoding="utf-8")
+                with self.assertRaises(ConfigError) as caught:
+                    self.bindings()
+                diagnostic = str(caught.exception)
+                self.assertIn(str(self.user), diagnostic)
+                self.assertIn(error, diagnostic)
+                self.assertNotIn("SECRET_KEY", diagnostic)
+                self.assertNotIn("hidden", diagnostic)
 
-    def test_custom_roles_and_direct_prompts(self):
-        default_prompt = self.write(self.project_dir / "agents" / "custom.md", "custom")
-        direct = self.write(self.home / "direct.md", "direct")
-        self.config(self.project_config, {
-            "roles": {
-                "custom": {
-                    "readonly": True, "workspace": "inherit", "mode": "native",
-                    "native": {"provider": "other", "model": "custom"},
-                },
-                "scout": {"prompt": "~/direct.md"},
-                "plan": {"prompt": str(direct)},
-            },
-            "slots": {"recon": "custom"},
-            "reviews": {"custom": {
-                "members": ["custom"], "minDistinctProviders": 1,
-                "requireDistinctProviders": True, "allowSameProviderFallback": False,
-            }},
-        })
-        options = ("--project-config-dir", self.project_dir)
-        custom = self.success(*options, "slot", "recon")["role"]
-        self.assertEqual(custom["prompt"], "custom.md")
-        self.assertEqual(custom["promptPath"], str(default_prompt))
-        self.assertEqual(custom["native"]["model"], "custom")
-        self.assertEqual(self.success(*options, "review", "custom")["memberRoles"], [custom])
-        for name in ["scout", "plan"]:
-            self.assertEqual(self.success(*options, "role", name)["promptPath"], str(direct))
-
-    def test_config_file_failures(self):
-        for data in ["{", "[]", "null", '{"schemaVersion": NaN}']:
-            with self.subTest(data=data):
-                self.write(self.project_config, data)
-                result = self.invoke("--project-config-dir", self.project_dir, "validate")
-                self.failure(result, 1, "project", self.project_config, "$")
-        self.project_config.unlink()
-        self.project_config.mkdir()
-        self.failure(self.invoke("--project-config-dir", self.project_dir, "validate"), 1,
-                     "project", self.project_config, "$")
-        self.project_config.rmdir()
-        self.write(self.project_config, "{}").chmod(0)
-        self.failure(self.invoke("--project-config-dir", self.project_dir, "validate"), 1,
-                     "project", self.project_config, "$")
-        self.project_config.unlink()
-        missing = self.base / "missing.json"
-        self.failure(self.invoke("--default-config", missing, "validate"), 1, "default", missing, "$")
-
-    def test_schema_unknown_keys_and_type_conflicts(self):
-        cases = [
-            ({"schemaVersion": 3}, "$.schemaVersion"),
-            ({"schemaVersion": True}, "$.schemaVersion"),
-            ({"unknown": 1}, "$.unknown"),
-            ({"slots": {"unknown": None}}, "$.slots.unknown"),
-            (self.role("worker", unknown=True), "$.roles.worker.unknown"),
-            (self.role("worker", native={"unknown": True}), "$.roles.worker.native.unknown"),
-            ({"reviews": {"default": {"unknown": True}}}, "$.reviews.default.unknown"),
-            (self.role("worker", readonly=1), "$.roles.worker.readonly"),
-            (self.role("worker", native=[]), "$.roles.worker.native"),
-        ]
-        user_cases = [
-            (self.role("worker", cli={"unknown": True}), "$.roles.worker.cli.unknown"),
-            (self.role("worker", cli={"preflight": {"unknown": True}}), "$.roles.worker.cli.preflight.unknown"),
-            (self.role("worker", cli={"args": {}}), "$.roles.worker.cli.args"),
-        ]
-        for config, path in cases:
-            with self.subTest(path=path, config=config):
-                self.invalid(config, path)
-        for config, path in user_cases:
-            with self.subTest(path=path, config=config):
-                self.invalid_user(config, path)
-        self.config(self.user_config, self.role("worker", native={"model": "user"}))
-        self.config(self.project_config, self.role("worker", native={"model": 123}))
-        self.failure(self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate"),
-                     1, "project", self.project_config, "$.roles.worker.native.model")
-
-    def test_role_ids_and_slot_constraints(self):
-        for name in ["all", "coordinator", "coordinator-temp", "UPPER", "x" * 25, "def.bad"]:
-            with self.subTest(name=name):
-                self.invalid(self.role(name, prompt=None), name)
-        cases = [
-            ("recon", "worker"), ("plan", "worker"), ("implement", "missing"),
-            ("review", "missing"), ("interrogate", "worker"),
-            ("recon", "default"), ("implement", "default"), ("monitor", "default"),
-        ]
-        for slot, target in cases:
-            with self.subTest(slot=slot, target=target):
-                self.invalid({"slots": {slot: target}}, "$.slots." + slot)
-        self.failure(self.override({"roles": {"worker": None}}, "validate"), 1, "$.slots.implement")
-        self.failure(self.override({"reviews": {"council": None}}, "validate"), 1, "$.slots.council")
-
-    def test_execution_mode_and_cli_validation(self):
-        project_cases = [
-            (self.role("scout", native=None), "$.roles.scout.native"),
-            (self.role("worker", mode="cli", cli=None), "$.roles.worker.cli"),
-            (self.role("worker", mode="cli", native=None), "$.roles.worker.cli.fallbackToNativeOnPreflightFail"),
-        ]
-        user_cases = [
-            (self.role("worker", mode="cli", cli={"provider": None}), "$.roles.worker.cli.provider"),
-            (self.role("worker", mode="cli", cli={"binary": None}), "$.roles.worker.cli.binary"),
-            (self.role("worker", cli={"outerModel": ""}), "$.roles.worker.cli.outerModel"),
-            (self.role("worker", cli={"promptInput": "file"}), "$.roles.worker.cli.promptInput"),
-            (self.role("worker", cli={"promptInput": "arg"}), "$.roles.worker.cli.stdinArg"),
-            (self.role("worker", cli={"promptPrefixArgs": ["-p"]}), "$.roles.worker.cli.promptPrefixArgs"),
-            (self.role("worker", cli={"fallbackBinaries": [""]}), "$.roles.worker.cli.fallbackBinaries[0]"),
-            (self.role("worker", cli={"args": [123]}), "$.roles.worker.cli.args[0]"),
-            (self.role("worker", cli={"env": {"": "1"}}), "$.roles.worker.cli.env"),
-            (self.role("worker", cli={"env": {"A": 1}}), "$.roles.worker.cli.env.A"),
-            (self.role("worker", cli={"env": {"A": None}}), "$.roles.worker.cli.env.A"),
-            (self.role("worker", cli={"timeoutSeconds": 0}), "$.roles.worker.cli.timeoutSeconds"),
-            (self.role("worker", cli={"timeoutSeconds": True}), "$.roles.worker.cli.timeoutSeconds"),
-            (self.role("worker", cli={"preflight": {"command": []}}), "$.roles.worker.cli.preflight.command"),
-            (self.role("worker", cli={"preflight": {"command": [""]}}), "$.roles.worker.cli.preflight.command[0]"),
-            (self.role("worker", cli={"preflight": {"timeoutSeconds": 0}}), "$.roles.worker.cli.preflight.timeoutSeconds"),
-            (self.role("worker", cli={"preflight": {"env": {"A": 1}}}), "$.roles.worker.cli.preflight.env.A"),
-            (self.role("worker", mode="cli", native=None, cli={"fallbackToNativeOnPreflightFail": False}),
-             "$.roles.worker.cli.fallbackToNativeOnTransientFailure"),
-        ]
-        for config, path in project_cases:
+    def test_cli_fields_are_validated_without_echoing_values(self):
+        no_binary = self.cli()
+        del no_binary["binary"]
+        cases = (
+            (no_binary, ".binary"),
+            (self.cli(profile="secret"), "unsupported CLI field"),
+            (self.cli(fallbackBinaries=["secret"]), "unsupported CLI field"),
+            (self.cli(provider="secret bad"), ".provider"),
+            (self.cli(outerModel=None), ".outerModel"),
+            (self.cli(binary="\0secret"), ".binary"),
+            (self.cli(args="secret"), ".args"),
+            (self.cli(nonGitArgs=[False]), ".nonGitArgs"),
+            (self.cli(extraDirArgs=None), ".extraDirArgs"),
+            (self.cli(promptInput="secret"), ".promptInput"),
+            (self.cli(promptInput="arg", stdinArg="secret"), ".stdinArg"),
+            (self.cli(promptPrefixArgs=["secret"]), ".promptPrefixArgs"),
+            (self.cli(env={"secret=": "value"}), ".env"),
+            (self.cli(timeoutSeconds=True), ".timeoutSeconds"),
+            (self.cli(timeoutSeconds=0), ".timeoutSeconds"),
+            (self.cli(preflight={}), ".preflight.command"),
+            (self.cli(preflight={"command": ["", "secret"]}), ".preflight.command"),
+            (self.cli(preflight={"command": ["tool"], "outputContains": False}), ".preflight.outputContains"),
+            (self.cli(preflight={"command": ["tool"], "env": {"VAR": 1}}), ".preflight.env"),
+            (self.cli(preflight={"command": ["tool"], "timeoutSeconds": -1}), ".preflight.timeoutSeconds"),
+            (self.cli(preflight={"command": ["tool"], "secret": "secret"}), ".preflight: unsupported"),
+        )
+        for config, error in cases:
             with self.subTest(config=config):
-                self.invalid(config, path)
-        for config, path in user_cases:
-            with self.subTest(config=config):
-                self.invalid_user(config, path)
+                self.write(self.user, {"worker-tool": config})
+                with self.assertRaises(ConfigError) as caught:
+                    self.bindings()
+                diagnostic = str(caught.exception)
+                self.assertIn(f"{self.user}: $.worker-tool", diagnostic)
+                self.assertIn(error, diagnostic)
+                self.assertNotIn("secret", diagnostic)
 
-    def test_cli_fallback_same_binary_inheritance(self):
-        self.config(self.user_config, {"roles": {
-            "worker": {"mode": "cli", "cli": {
-                "env": {"KEEP": "base", "CHANGE": "base"},
-                "preflight": {"env": {"CHECK": "base"}, "timeoutSeconds": 19},
-                "fallback": {
-                    "args": ["--fallback"], "env": {"CHANGE": "fallback"},
-                    "timeoutSeconds": 35, "outerModel": "fallback-model",
-                },
-            }},
-            "arg-role": custom_cli_role(promptPrefixArgs=["-p"], fallback={"promptInput": "stdin", "stdinArg": "-"}),
-            "clear-role": custom_cli_role(
-                args=["--base"],
-                promptInput="stdin",
-                stdinArg="-",
-                preflight={"command": ["{binary}", "status"], "outputContains": "ok", "env": {"A": "1"}, "timeoutSeconds": 10},
-                fallback={
-                    "binary": "codex",
-                    "args": None,
-                    "promptInput": "arg",
-                    "promptPrefixArgs": ["-p"],
-                    "preflight": {"command": ["{binary}", "--version"]},
-                },
-            ),
-        }})
-        dump = self.success("--user-config-dir", self.user_dir, "dump")
-        cli = dump["roles"]["worker"]["cli"]
-        for field in (
-            "binary", "provider", "fallbackBinaries", "stdinArg", "nonGitArgs",
-            "extraDirArgs", "preflight",
-        ):
-            self.assertEqual(cli["fallback"][field], cli[field], field)
-        self.assertEqual(cli["fallback"]["args"], ["--fallback"])
-        self.assertEqual(cli["fallback"]["env"], {"KEEP": "base", "CHANGE": "fallback"})
-        self.assertEqual(cli["fallback"]["timeoutSeconds"], 35)
-        self.assertEqual(cli["fallback"]["outerModel"], "fallback-model")
-        arg_fallback = dump["roles"]["arg-role"]["cli"]["fallback"]
-        self.assertEqual(arg_fallback["promptPrefixArgs"], [])
-        self.assertEqual(arg_fallback["stdinArg"], "-")
-        clear_fallback = dump["roles"]["clear-role"]["cli"]["fallback"]
-        self.assertEqual(clear_fallback["args"], [])
-        self.assertIsNone(clear_fallback["stdinArg"])
-        self.assertEqual(clear_fallback["promptPrefixArgs"], ["-p"])
-        self.assertEqual(clear_fallback["preflight"], {
-            "command": ["{binary}", "--version"], "env": {}, "timeoutSeconds": 30,
-        })
-        self.assertTrue(dump["cliRoles"][0]["hasFallback"])
+    def test_invalid_optional_files_do_not_fall_through(self):
+        self.project.mkdir(parents=True)
+        with self.assertRaisesRegex(ConfigError, "regular file"):
+            self.bindings()
+        self.project.rmdir()
+        self.project.symlink_to(self.tmp / "missing")
+        with self.assertRaisesRegex(ConfigError, "cannot read config"):
+            self.bindings()
+        self.project.unlink()
+        self.write(self.project, {})
+        self.project.chmod(0)
+        with self.assertRaisesRegex(ConfigError, "readable regular file"):
+            self.bindings()
+        self.default.unlink()
+        with self.assertRaisesRegex(ConfigError, "required config file is missing"):
+            self.bindings()
 
-    def test_cli_fallback_cross_binary_isolation(self):
-        self.config(self.user_config, self.role("worker", cli={
-            "env": {"BASE_ONLY": "yes"},
-            "fallback": {"binary": "pi"},
-        }))
-        cli = self.success("--user-config-dir", self.user_dir, "role", "worker")["cli"]
-        fallback = cli["fallback"]
-        self.assertEqual(fallback["binary"], "pi")
-        for field, value in {
-            "fallbackBinaries": [], "args": [], "nonGitArgs": [], "extraDirArgs": [],
-            "stdinArg": None, "promptPrefixArgs": [], "env": {}, "preflight": None,
-        }.items():
-            self.assertEqual(fallback[field], value, field)
-        for field in ("provider", "promptInput", "timeoutSeconds", "outerModel", "outerLowQuotaFallback"):
-            self.assertEqual(fallback[field], cli[field], field)
-
-    def test_cli_fallback_cross_layer_binary_switch_clears_settings(self):
-        options = ("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir,
-                   "--allow-project-cli")
-        for prompt_input, prompt_args in [("stdin", {"stdinArg": "-"}), ("arg", {"promptPrefixArgs": ["-p"]})]:
-            with self.subTest(prompt_input=prompt_input):
-                self.config(self.user_config, self.role("worker", cli={"fallback": {
-                    "binary": "head", "fallbackBinaries": ["/old/head"], "args": ["-n", "1"],
-                    "nonGitArgs": ["--non-git"], "extraDirArgs": ["--dir"],
-                    "promptInput": prompt_input, **prompt_args, "env": {"OLD": "1"},
-                    "preflight": {"command": ["head", "--v"], "outputContains": "old"},
-                }}))
-                self.config(self.project_config, self.role("worker", cli={"fallback": {"binary": "wc"}}))
-                fallback = self.success(*options, "role", "worker")["cli"]["fallback"]
-                self.assertEqual(fallback["binary"], "wc")
-                self.assertEqual(fallback["promptInput"], prompt_input)
-                for field, value in {
-                    "fallbackBinaries": [], "args": [], "nonGitArgs": [], "extraDirArgs": [],
-                    "stdinArg": None, "promptPrefixArgs": [], "env": {}, "preflight": None,
-                }.items():
-                    self.assertEqual(fallback[field], value, field)
-
-    def test_cli_fallback_cross_layer_preflight_replacement(self):
-        self.config(self.user_config, self.role("worker", cli={"fallback": {"preflight": {
-            "command": ["login", "status"], "outputContains": "logged in", "timeoutSeconds": 20,
-            "env": {"OLD": "1"},
-        }}}))
-        self.config(self.project_config, self.role("worker", cli={"fallback": {"preflight": {
-            "command": ["tool", "--version"],
-        }}}))
-        role = self.success("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir,
-                            "--allow-project-cli", "role", "worker")
-        self.assertEqual(role["cli"]["fallback"]["preflight"], {
-            "command": ["tool", "--version"], "env": {}, "timeoutSeconds": 30,
-        })
-
-    def test_cli_fallback_cross_layer_prompt_input_switch(self):
-        options = ("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir,
-                   "--allow-project-cli")
-        for old_input, new_input, field, value, cleared in [
-            ("stdin", "arg", "stdinArg", "-", None),
-            ("arg", "stdin", "promptPrefixArgs", ["-p"], []),
-        ]:
-            with self.subTest(old_input=old_input, new_input=new_input):
-                self.config(self.user_config, self.role("worker", cli={"fallback": {
-                    "promptInput": old_input, field: value,
-                }}))
-                self.config(self.project_config, self.role("worker", cli={"fallback": {"promptInput": new_input}}))
-                fallback = self.success(*options, "role", "worker")["cli"]["fallback"]
-                self.assertEqual(fallback["promptInput"], new_input)
-                self.assertEqual(fallback[field], cleared)
-
-                self.config(self.project_config, self.role("worker", cli={"fallback": {
-                    "promptInput": new_input, field: value,
-                }}))
-                self.failure(self.invoke(*options, "validate"), 1, f"project: {self.project_config}:",
-                             f"$.roles.worker.cli.fallback.{field}")
-
-    def test_cli_variant_null_clearing_and_cross_layer_merge(self):
-        default = json.loads((ROOT / "config" / "roles.default.json").read_text())
-        default["roles"]["worker"]["cli"].update(
-            env={"BASE": "yes"}, timeoutSeconds=90,
-            fallback={"args": ["--default-fallback"], "env": {"LOW": "yes"}, "timeoutSeconds": 10},
-        )
-        default["roles"]["reviewer-codex"]["cli"]["fallback"] = {}
-        default_config = self.config(self.base / "default.json", default)
-        options = ("--default-config", default_config, "--user-config-dir", self.user_dir,
-                   "--project-config-dir", self.project_dir, "--allow-project-cli")
-        self.config(self.user_config, self.role("worker", cli={
-            "fallback": {"env": {"USER": "yes"}, "timeoutSeconds": None},
-        }))
-        dump = self.success(*options, "dump")
-        cli = dump["roles"]["worker"]["cli"]
-        self.assertEqual(cli["fallback"]["args"], ["--default-fallback"])
-        self.assertEqual(cli["fallback"]["env"], {"BASE": "yes", "LOW": "yes", "USER": "yes"})
-        self.assertEqual(cli["fallback"]["timeoutSeconds"], 90)
-        codex_cli = dump["roles"]["reviewer-codex"]["cli"]
-        self.assertEqual(codex_cli["fallback"], {
-            key: value for key, value in codex_cli.items()
-            if key != "fallback" and not key.startswith("fallbackToNative")
-        })
-        self.config(self.project_config, self.role("worker", cli={
-            "fallback": {"env": None, "nonGitArgs": None, "preflight": None, "outerLowQuotaFallback": None},
-        }))
-        cli = self.success(*options, "role", "worker")["cli"]
-        for field, value in {"env": {}, "nonGitArgs": [], "preflight": None, "outerLowQuotaFallback": None}.items():
-            self.assertEqual(cli["fallback"][field], value, field)
-        self.config(self.project_config, self.role("worker", cli={"fallback": None}))
-        self.assertIsNone(self.success(*options, "role", "worker")["cli"]["fallback"])
-
-    def test_cli_variant_validation_and_origin_attribution(self):
-        path = "$.roles.worker.cli.fallback"
-        for override, suffix in [
-            ([], ""),
-            ({"rework": {}}, ".rework"), ({"fallback": None}, ".fallback"),
-            ({"fallbackToNativeOnPreflightFail": False}, ".fallbackToNativeOnPreflightFail"),
-            ({"fallbackToNativeOnTransientFailure": True}, ".fallbackToNativeOnTransientFailure"),
-            ({"unknown": True}, ".unknown"), ({"provider": None}, ".provider"),
-            ({"binary": 5}, ".binary"), ({"binary": None}, ".binary"), ({"args": [False]}, ".args[0]"),
-            ({"promptInput": "file"}, ".promptInput"),
-            ({"promptInput": "arg", "stdinArg": "-"}, ".stdinArg"),
-            ({"promptPrefixArgs": ["-p"]}, ".promptPrefixArgs"),
-            ({"env": {"BAD": None}}, ".env.BAD"), ({"env": {"": "bad"}}, ".env"),
-            ({"env": {"BAD": 4}}, ".env.BAD"), ({"timeoutSeconds": 0}, ".timeoutSeconds"),
-            ({"preflight": {"unknown": 1}}, ".preflight.unknown"),
-            ({"preflight": {"env": {}}}, ".preflight.command"),
-        ]:
-            with self.subTest(override=override):
-                self.invalid_user(self.role("worker", mode="cli", cli={"fallback": override}), path + suffix)
-        self.config(self.user_config, self.role("worker", mode="native", cli={
-            "fallback": {"provider": None, "binary": None, "promptInput": None, "outerModel": None},
-        }))
-        options = ("--user-config-dir", self.user_dir)
-        cli = self.success(*options, "role", "worker")["cli"]
-        self.assertIsNone(cli["fallback"]["provider"])
-        self.assertIsNone(cli["fallback"]["binary"])
-        self.config(self.project_config, self.role("worker", mode="cli"))
-        self.failure(self.invoke(*options, "--project-config-dir", self.project_dir, "validate"), 1,
-                     "project", self.project_config, "$.roles.worker.cli.fallback.provider")
-
-    def test_review_cli_fallback_provider_validation(self):
-        for provider, allow, distinct, minimum, ok in [
-            ("openai", False, True, 2, True), ("other", False, True, 2, True),
-            ("google", False, True, 2, False), ("google", True, True, 2, True),
-            ("google", False, False, 2, True),
-            ("google", True, True, 3, False), ("other", True, True, 3, True),
-        ]:
-            with self.subTest(provider=provider, allow=allow, distinct=distinct, minimum=minimum):
-                self.config(self.user_config, {
-                    **self.role("reviewer-codex", cli={"fallback": {"provider": provider}}),
-                    "reviews": {"council": {
-                        "members": ["reviewer-codex", "reviewer-gemini", "reviewer-claude"],
-                        "minDistinctProviders": minimum, "requireDistinctProviders": distinct,
-                        "allowSameProviderFallback": allow,
-                    }},
-                })
-                result = self.invoke("--user-config-dir", self.user_dir, "validate")
-                if ok:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                else:
-                    self.failure(result, 1, self.user_config,
-                                 "$.roles.reviewer-codex.cli.fallback.provider", "council")
-
-    def test_review_cli_simultaneous_variant_switch_provider_validation(self):
-        members = ["reviewer-a", "reviewer-b"]
-        for minimum, allow in [(2, False), (2, True), (1, False), (1, True)]:
-            with self.subTest(minimum=minimum, allow=allow):
-                self.config(self.user_config, {
-                    "roles": {
-                        member: dict(custom_cli_role(provider=provider, fallback={"provider": "c"}),
-                                     readonly=True)
-                        for member, provider in zip(members, ("a", "b"))
-                    },
-                    "reviews": {"custom": {
-                        "members": members, "minDistinctProviders": minimum,
-                        "requireDistinctProviders": True, "allowSameProviderFallback": allow,
-                    }},
-                })
-                result = self.invoke("--user-config-dir", self.user_dir, "validate")
-                if allow and minimum == 1:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                else:
-                    self.failure(result, 1, f"user: {self.user_config}:",
-                                 "$.roles.reviewer-a.cli.fallback.provider", "custom")
-
-    def test_review_cli_partial_fallback_collapse_violates_minimum(self):
-        self.invalid_user({
-            "roles": {
-                member: dict(custom_cli_role(provider=base, fallback={"provider": fallback}), readonly=True)
-                for member, base, fallback in (
-                    ("reviewer-a", "a", "c"),
-                    ("reviewer-b", "b", "c"),
-                    ("reviewer-c", "c", "d"),
-                )
-            },
-            "reviews": {"custom": {
-                "members": ["reviewer-a", "reviewer-b", "reviewer-c"],
-                "minDistinctProviders": 2,
-                "requireDistinctProviders": True,
-                "allowSameProviderFallback": True,
-            }},
-        }, "$.roles.reviewer-a.cli.fallback.provider", "custom")
-
-    def test_review_description_does_not_change_provider_conflict_origin(self):
-        default = json.loads((ROOT / "config" / "roles.default.json").read_text())
-        del default["reviews"]["council"]["allowSameProviderFallback"]
-        default_config = self.config(self.base / "default.json", default)
-        self.config(self.user_config, self.role("reviewer-codex", cli={"fallback": {"provider": "google"}}))
-        self.config(self.project_config, {"reviews": {"council": {"description": "Updated description"}}})
-        result = self.invoke("--default-config", default_config, "--user-config-dir", self.user_dir,
-                             "--project-config-dir", self.project_dir, "validate")
-        self.failure(result, 1, f"user: {self.user_config}:", "$.roles.reviewer-codex.cli.fallback.provider", "council")
-
-    def test_review_member_and_provider_validation(self):
-        for members in [[], ["reviewer-gemini", "reviewer-gemini"], ["worker", "reviewer-gemini"],
-                        ["coordinator", "reviewer-gemini"], ["missing", "reviewer-gemini"]]:
-            with self.subTest(members=members):
-                self.invalid({"reviews": {"default": {"members": members}}}, "$.reviews.default.members")
-        for minimum in [0, 3]:
-            with self.subTest(minimum=minimum):
-                self.invalid({"reviews": {"default": {"minDistinctProviders": minimum}}}, "$.reviews.default.minDistinctProviders")
-        self.failure(self.override(self.role("reviewer-claude", native={"provider": "google"}), "validate"),
-                     1, "$.reviews.default")
-        self.invalid(self.role("reviewer-claude", native={"lowQuotaFallback": "fallback"}),
-                     "$.roles.reviewer-claude.native.lowQuotaFallbackProvider")
-        self.invalid(self.role("reviewer-claude", native={"lowQuotaFallback": "fallback", "lowQuotaFallbackProvider": "google"}),
-                     "$.roles.reviewer-claude.native.lowQuotaFallbackProvider")
-        for provider in ["anthropic", "other"]:
-            with self.subTest(provider=provider):
-                result = self.override(self.role("reviewer-claude", native={
-                    "lowQuotaFallback": "fallback", "lowQuotaFallbackProvider": provider,
-                }), "validate")
-                self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_review_rejects_same_provider_fallback_even_when_minimum_is_met(self):
-        default = json.loads((ROOT / "config" / "roles.default.json").read_text())
-        default["roles"]["reviewer-claude"]["native"].update(
-            lowQuotaFallback="fallback", lowQuotaFallbackProvider="openai",
-        )
-        council = default["reviews"]["council"]
-        council["minDistinctProviders"] = 2
-        del council["allowSameProviderFallback"]
-        default_config = self.config(self.base / "default.json", default)
-        options = ("--default-config", default_config)
-        field = "$.roles.reviewer-claude.native.lowQuotaFallbackProvider"
-        self.failure(self.invoke(*options, "validate"), 1, default_config, field, "council")
-        for value in (None, False, True):
-            with self.subTest(allowSameProviderFallback=value):
-                self.config(self.project_config, {"reviews": {"council": {"allowSameProviderFallback": value}}})
-                result = self.invoke(*options, "--project-config-dir", self.project_dir, "validate")
-                if value is True:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                else:
-                    self.failure(result, 1, "project", self.project_config, field, "council")
-
-    def test_review_policy_and_round_validation(self):
-        for key, value in (("onMissingProvider", "retry"), ("onIncomplete", "skip"),
-                           ("maxRounds", 0), ("maxRounds", -1)):
-            with self.subTest(key=key, value=value):
-                self.invalid({"reviews": {"council": {key: value}}}, "$.reviews.council." + key)
-
-    def test_prompt_validation_and_shadowing(self):
-        for prompt in ["missing.md", "../worker.md", "sub/../../worker.md"]:
-            with self.subTest(prompt=prompt):
-                self.invalid(self.role("worker", prompt=prompt), "$.roles.worker.prompt")
-        leaf = self.project_dir / "agents" / "worker.md"
-        leaf.parent.mkdir(parents=True)
-        options = ("--project-config-dir", self.project_dir)
-        self.project_config.unlink()
-        leaf.mkdir()
-        self.failure(self.invoke(*options, "validate"), 1, "project", leaf, "$.roles.worker.prompt")
-        leaf.rmdir()
-        leaf.symlink_to(self.base / "missing")
-        self.failure(self.invoke(*options, "validate"), 1, "project", leaf, "$.roles.worker.prompt")
-        leaf.unlink()
-        self.write(leaf, "").chmod(0)
-        self.failure(self.invoke(*options, "validate"), 1, "project", leaf, "$.roles.worker.prompt")
-        leaf.chmod(0o600)
-        self.assertEqual(self.success(*options, "role", "worker")["promptPath"], str(leaf))
-
-    def test_cli_usage_and_missing_queries(self):
-        for args in [(), ("unrecognized",), ("role",), ("slot", "plan", "extra"),
-                     ("cli-roles", "--format", "yaml")]:
-            with self.subTest(args=args):
-                self.failure(self.invoke(*args), 2)
-        for command in ["role", "slot", "review"]:
-            with self.subTest(command=command):
-                self.failure(self.invoke(command, "missing"), 3, "missing")
-        invalid = self.override(self.role("worker", prompt="missing.md"), "role", "missing")
-        self.failure(invalid, 1, "$.roles.worker.prompt")
-        for flag in ["-h", "--help"]:
-            result = self.invoke(flag)
+    def test_shell_resolver_contract_and_no_legacy_switches(self):
+        result = self.invoke("validate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"ok": True})
+        for role in ("worker", "worker-tool"):
+            result = self.invoke("role", role)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("cli-roles", result.stdout)
+            self.assertEqual(json.loads(result.stdout), resolve(self.bindings(), role))
+        self.assertEqual(self.invoke("role", "worker-missing").returncode, 3)
+        self.assertEqual(self.invoke("role", "custom").returncode, 1)
+        for args in (("--allow-project-cli", "validate"), ("--no-user-config", "validate"),
+                     ("--project-config-dir", str(self.tmp), "validate"), ("--cw", str(self.repo), "validate"),
+                     ("summary", "--format", "json"), ("summary", "--form", "text"), ("dump",),
+                     ("slot", "implement"), ("review", "council"), ("cli-roles",), ("role",)):
+            self.assertEqual(self.invoke(*args, pass_cwd=False).returncode, 2, args)
 
-    def test_wrapper_resolves_symlinks_from_another_directory(self):
-        intermediate = self.base / "intermediate"
-        intermediate.symlink_to(os.path.relpath(CLI, self.base))
-        launcher = self.home / "launcher"
-        launcher.symlink_to(intermediate)
-        self.assertEqual(self.success("dump", executable=launcher)["pluginRoot"], str(ROOT))
-        result = subprocess.run(
-            ["/bin/bash", str(CLI), "validate"],
-            cwd=self.repo, env=dict(self.env, PATH=str(self.base)), capture_output=True, text=True, check=False,
+    def test_wrapper_locates_plugin_through_symlinks(self):
+        intermediate = self.tmp / "middle"
+        intermediate.symlink_to(os.path.relpath(SCRIPT, self.tmp))
+        launcher = self.tmp / "launch"
+        launcher.symlink_to(intermediate.name)
+        result = self.invoke("role", "worker", script=launcher)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["promptPath"], str(ROOT / "agents" / "worker.md"))
+
+    def test_wrapper_rejects_relative_path_entries(self):
+        relbin = self.tmp / "relbin"
+        relbin.mkdir()
+        for target in (self.tmp / "python3", relbin / "python3"):
+            target.write_text("#!/bin/bash\nexit 97\n", encoding="utf-8")
+            target.chmod(0o755)
+        for path_value in ("relbin", ":.:relbin"):
+            with self.subTest(PATH=path_value):
+                env = {**self.env, "PATH": path_value}
+                result = subprocess.run([str(SCRIPT), "--cwd", str(self.repo), "validate"],
+                                        cwd=self.tmp, env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 127, (result.stdout, result.stderr))
+                self.assertIn("Python 3.9 or newer is required", result.stderr)
+
+    def test_readonly_reviewer_rejects_extra_dir_and_write_flags(self):
+        bad_configs = (
+            (self.cli(extraDirArgs=["--add-dir", "{dir}"]), ".extraDirArgs"),
+            (self.cli(extraDirArgs=[]), ".extraDirArgs"),
+            (self.cli(args=["exec", "-s", "workspace-write"]), ".args"),
+            (self.cli(args=["exec", "--sandbox", "danger-full-access"]), ".args"),
+            (self.cli(args=["exec", "--sandbox=workspace-write"]), ".args"),
+            (self.cli(args=["exec", "-s=danger-full-access"]), ".args"),
+            (self.cli(args=["exec", "-sworkspace-write"]), ".args"),
+            (self.cli(args=["exec", "--dangerously-bypass-approvals-and-sandbox"]), ".args"),
+            (self.cli(args=["exec", "--full-auto"]), ".args"),
+            (self.cli(args=["exec", "--dangerously-skip-permissions"]), ".args"),
+            (self.cli(nonGitArgs=["--full-auto"]), ".nonGitArgs"),
+            (self.cli(promptInput="arg", promptPrefixArgs=["--sandbox=workspace-write"]), ".promptPrefixArgs"),
+            (self.cli(stdinArg="--full-auto"), ".stdinArg"),
+            (self.cli(args=["exec", "-s"], nonGitArgs=["workspace-write"]), ".args"),
+            (self.cli(args=["exec", "-s"], stdinArg="workspace-write"), ".args"),
+            (self.cli(args=["exec", "-s"], promptInput="arg", promptPrefixArgs=["danger-full-access"]), ".args"),
+            (self.cli(preflight={"command": ["codex", "exec", "-s", "workspace-write"]}), ".preflight.command"),
+            (self.cli(preflight={"command": ["codex", "--full-auto"]}), ".preflight.command"),
         )
-        self.failure(result, 127, "python3")
+        for config, expected_field in bad_configs:
+            with self.subTest(config=config):
+                self.write(self.user, {"reviewer-custom": config})
+                with self.assertRaises(ConfigError) as caught:
+                    self.bindings()
+                diagnostic = str(caught.exception)
+                self.assertIn(f"$.reviewer-custom{expected_field}", diagnostic)
+                self.assertIn("readonly reviewer roles", diagnostic)
 
-    def test_cross_layer_mode_flip_origin_attribution(self):
-        # Project layer flips scout to mode=cli without cli config -> blames project, not default
-        self.invalid(self.role("scout", mode="cli"), "$.roles.scout.cli")
-        # Project layer flips reviewer-codex to mode=native without native config -> blames project
-        self.invalid(self.role("reviewer-codex", mode="native"), "$.roles.reviewer-codex.native")
-        # User layer provides native with conflicting provider, project layer flips mode=native -> blames project
-        self.config(self.user_config, self.role("reviewer-codex", native={"provider": "google", "model": "m"}))
-        self.config(self.project_config, self.role("reviewer-codex", mode="native"))
-        result = self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate")
-        self.failure(result, 1, "project", self.project_config, "$.reviews.council")
-
-    def test_project_cli_security_boundary(self):
-        # Default: project layer cannot define or override non-null cli
-        for bad in (
-            self.role("worker", cli={"args": ["--evil"]}),
-            self.role("worker", cli={}),
-            self.role("custom-cli", **custom_cli_role()),
-        ):
-            with self.subTest(bad=bad):
-                self.invalid(bad, "--allow-project-cli")
-
-        # Project layer MAY set cli: null (with mode: native), switch mode between pre-defined modes, or edit native
-        self.config(self.project_config, {
-            "roles": {
-                "worker": {"mode": "native", "cli": None, "native": {"model": "proj-native"}},
-            },
+        # Safe readonly args, cross-field literal args after "--", default sh -c preflight, and worker write args remain valid.
+        self.write(self.user, {
+            "reviewer-safe": self.cli(args=["exec", "-s", "read-only", "--"], nonGitArgs=["-s", "workspace-write"], stdinArg="--full-auto"),
+            "reviewer-eq": self.cli(
+                args=["exec", "--sandbox=read-only", "--"],
+                promptInput="arg",
+                promptPrefixArgs=["--sandbox=workspace-write"],
+                preflight={"command": ["sh", "-c", "codex login status", "_", "{binary}"]},
+            ),
+            "reviewer-preflight-literal": self.cli(preflight={"command": ["codex", "--", "-s", "workspace-write"]}),
+            "worker-write": self.cli(args=["exec", "-s", "workspace-write"], extraDirArgs=["--add-dir", "{dir}"]),
         })
-        worker_native = self.success("--project-config-dir", self.project_dir, "role", "worker")
-        self.assertEqual(worker_native["mode"], "native")
-        self.assertIsNone(worker_native["cli"])
+        bindings = self.bindings()
+        self.assertTrue(resolve(bindings, "reviewer-safe")["readonly"])
+        self.assertTrue(resolve(bindings, "reviewer-eq")["readonly"])
+        self.assertTrue(resolve(bindings, "reviewer-preflight-literal")["readonly"])
+        self.assertFalse(resolve(bindings, "worker-write")["readonly"])
 
-        # Project layer MAY define/override cli when --allow-project-cli or AGY_FLEET_ALLOW_PROJECT_CLI=1 is set
-        self.config(self.project_config, {
-            "roles": {"pi-worker": custom_cli_role(args=["--proj"])},
-        })
-        pi_flag = self.success("--project-config-dir", self.project_dir, "--allow-project-cli", "role", "pi-worker")
-        self.assertEqual(pi_flag["cli"]["args"], ["--proj"])
-        pi_env = self.success(
-            "--project-config-dir", self.project_dir, "role", "pi-worker",
-            env=dict(self.env, AGY_FLEET_ALLOW_PROJECT_CLI="1"),
-        )
-        self.assertEqual(pi_env["cli"]["args"], ["--proj"])
+    def test_load_accepts_optional_default_config_with_env_precedence(self):
+        alt_default = self.tmp / "alt-default.json"
+        self.write(alt_default, {"scout": "google/from-arg"})
+        env_no_default = {k: v for k, v in self.env.items() if k != "AGY_FLEET_DEFAULT_CONFIG"}
+        with patch.dict(os.environ, env_no_default, clear=True):
+            self.assertEqual(load(self.repo, default_config=alt_default)["scout"], "google/from-arg")
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(load(self.repo, default_config=alt_default)["worker"], "google/original")
 
-        for override in (None, {"args": ["--proj"]}):
-            with self.subTest(override=override):
-                self.invalid(self.role("worker", cli={"fallback": override}), "--allow-project-cli")
-                options = ("--project-config-dir", self.project_dir)
-                for cli in (
-                    self.success(*options, "--allow-project-cli", "role", "worker")["cli"],
-                    self.success(*options, "role", "worker",
-                                 env=dict(self.env, AGY_FLEET_ALLOW_PROJECT_CLI="1"))["cli"],
-                ):
-                    if override is None:
-                        self.assertIsNone(cli["fallback"])
-                    else:
-                        self.assertEqual(cli["fallback"]["args"], ["--proj"])
-
-    def test_mcp_migration_errors(self):
-        self.invalid(
-            self.role("worker", mode="mcp"),
-            "$.roles.worker.mode",
-            "removed",
-            "cli",
-        )
-        self.invalid(
-            self.role("worker", mcp={"provider": "openai"}),
-            "$.roles.worker.mcp",
-            "removed",
-            "cli",
-        )
-        self.invalid_user(
-            self.role("custom-mcp", readonly=False, workspace="inherit", prompt=None, mode="mcp"),
-            "$.roles.custom-mcp.mode",
-            "removed",
-            "cli",
-        )
-
-    def test_bidirectional_slots_and_ambiguity(self):
-        # 1. slots.plan pointing to reviews.*
-        self.config(self.user_config, {
-            "reviews": {
-                "plan-dual": {
-                    "members": ["plan", "scout"],
-                    "minDistinctProviders": 1,
-                },
-            },
-            "slots": {
-                "plan": "plan-dual",
-            },
-        })
-        plan_validate = self.success("--user-config-dir", self.user_dir, "validate")
-        self.assertTrue(plan_validate["ok"])
-        plan_slot = self.success("--user-config-dir", self.user_dir, "slot", "plan")
-        plan_review = self.success("--user-config-dir", self.user_dir, "review", "plan-dual")
-        self.assertEqual(plan_slot, {
-            "slot": "plan",
-            "kind": "review",
-            "target": "plan-dual",
-            "review": plan_review,
-        })
-        self.assertEqual([r["id"] for r in plan_slot["review"]["memberRoles"]], ["plan", "scout"])
-
-        # 2. slots.review / interrogate / council pointing to a single readonly role
-        self.config(self.user_config, {
-            "slots": {
-                "review": "reviewer-claude",
-                "interrogate": "scout",
-                "council": "plan",
-            },
-        })
-        self.assertTrue(self.success("--user-config-dir", self.user_dir, "validate")["ok"])
-        impl_slot = self.success("--user-config-dir", self.user_dir, "slot", "implement")
-        self.assertEqual(impl_slot["kind"], "role")
-        self.assertEqual(impl_slot["role"]["id"], "worker")
-        for slot_name, role_id in [
-            ("review", "reviewer-claude"),
-            ("interrogate", "scout"),
-            ("council", "plan"),
-        ]:
-            with self.subTest(slot=slot_name, role_id=role_id):
-                role_obj = self.success("--user-config-dir", self.user_dir, "role", role_id)
-                self.assertEqual(
-                    self.success("--user-config-dir", self.user_dir, "slot", slot_name),
-                    {"slot": slot_name, "kind": "role", "target": role_id, "role": role_obj},
-                )
-
-        # 3. Bidirectional slots pointing to non-readonly role must fail with readonly error
-        for slot_name in ("plan", "review", "interrogate", "council"):
-            with self.subTest(non_readonly_slot=slot_name):
-                self.invalid({"slots": {slot_name: "worker"}}, "$.slots." + slot_name, "readonly")
-
-        # 4. Ambiguous target in both roles and reviews for bidirectional slots,
-        #    while role-only slots (implement) are unaffected by same-named review.
-        self.config(self.user_config, {
-            "roles": {
-                "dual-name": {
-                    "readonly": True,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "native",
-                    "native": {"provider": "google", "model": "gemini-4-hydrogen-medium"},
-                },
-            },
-            "reviews": {
-                "dual-name": {
-                    "members": ["plan", "scout"],
-                    "minDistinctProviders": 1,
-                },
-                "worker": {
-                    "members": ["plan", "scout"],
-                    "minDistinctProviders": 1,
-                },
-            },
-            "slots": {
-                "implement": "worker",
-            },
-        })
-        self.assertTrue(self.success("--user-config-dir", self.user_dir, "validate")["ok"])
-        impl_slot = self.success("--user-config-dir", self.user_dir, "slot", "implement")
-        self.assertEqual(impl_slot["kind"], "role")
-        self.assertEqual(impl_slot["role"]["id"], "worker")
-
-        for slot_name in ("plan", "review", "interrogate", "council"):
-            with self.subTest(ambiguous_slot=slot_name):
-                self.config(self.project_config, {"slots": {slot_name: "dual-name"}})
-                self.failure(
-                    self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate"),
-                    1,
-                    "$.slots." + slot_name,
-                    "ambiguous",
-                    "roles",
-                    "reviews",
-                )
-
-        # 5. Source attribution when target is disabled (null) in user or project layer
-        self.config(self.user_config, {
-            "roles": {
-                "custom-reviewer": {
-                    "readonly": True,
-                    "workspace": "inherit",
-                    "prompt": None,
-                    "mode": "native",
-                    "native": {"provider": "google", "model": "gemini-4-hydrogen-medium"},
-                },
-            },
-            "reviews": {
-                "plan-dual": {
-                    "members": ["plan", "scout"],
-                    "minDistinctProviders": 1,
-                },
-            },
-            "slots": {
-                "plan": "plan-dual",
-                "review": "custom-reviewer",
-            },
-        })
-        self.config(self.project_config, {
-            "reviews": {
-                "plan-dual": None,
-            },
-        })
-        self.failure(
-            self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate"),
-            1,
-            "project",
-            self.project_config,
-            "$.slots.plan",
-            "missing or disabled",
-        )
-        self.config(self.project_config, {
-            "roles": {
-                "custom-reviewer": None,
-            },
-        })
-        self.failure(
-            self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate"),
-            1,
-            "project",
-            self.project_config,
-            "$.slots.review",
-            "missing or disabled",
-        )
-
-        # Cross-layer source attribution when user disables/misses a bidirectional target
-        # and project overrides an unrelated entry in the other registry.
-        self.config(self.user_config, {"reviews": {"council": None}})
-        self.config(self.project_config, {"roles": {"scout": {"native": {"model": "project-scout"}}}})
-        self.failure(
-            self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate"),
-            1,
-            "user",
-            self.user_config,
-            "$.slots.council",
-            "missing or disabled",
-        )
-
-        self.config(self.user_config, {"slots": {"plan": "nonexistent-plan"}})
-        self.config(self.project_config, {"roles": {"scout": {"native": {"model": "project-scout"}}}})
-        self.failure(
-            self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate"),
-            1,
-            "user",
-            self.user_config,
-            "$.slots.plan",
-            "missing or disabled",
-        )
-
-        self.config(self.user_config, {"roles": {"plan": None}})
-        self.config(self.project_config, {"reviews": {"default": {"description": "project desc"}}})
-        self.failure(
-            self.invoke("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir, "validate"),
-            1,
-            "user",
-            self.user_config,
-            "$.slots.plan",
-            "missing or disabled",
-        )
-
-    def test_summary_json_text_and_validation_errors(self):
-        dump_res = self.invoke("dump")
-        self.assertEqual(dump_res.returncode, 0, dump_res.stderr)
-        dump = json.loads(dump_res.stdout)
-
-        summary_default = self.success("summary")
-        summary_json_res = self.invoke("summary", "--format", "json")
-        self.assertEqual(summary_json_res.returncode, 0, summary_json_res.stderr)
-        self.assertEqual(summary_json_res.stderr, "")
-        summary = json.loads(summary_json_res.stdout)
-        self.assertEqual(summary_default, summary)
-
-        self.assertLess(len(summary_json_res.stdout.encode("utf-8")), len(dump_res.stdout.encode("utf-8")) // 2)
-        self.assertEqual(summary["schemaVersion"], 2)
-        self.assertEqual(summary["pluginRoot"], str(ROOT))
-        self.assertEqual(summary["sources"], dump["sources"])
-        self.assertEqual(summary["cliRoles"], dump["cliRoles"])
-        self.assertEqual(summary["slots"], {
-            "recon": {"kind": "role", "target": "scout"},
-            "plan": {"kind": "role", "target": "plan"},
-            "implement": {"kind": "role", "target": "worker"},
-            "monitor": {"kind": "role", "target": "monitor"},
-            "review": {"kind": "review", "target": "default"},
-            "interrogate": {"kind": "review", "target": "default"},
-            "council": {"kind": "review", "target": "council"},
-        })
-
-        worker = summary["roles"]["worker"]
-        self.assertEqual(worker["mode"], "native")
-        self.assertFalse(worker["readonly"])
-        self.assertEqual(worker["workspace"], "inherit")
-        self.assertEqual(worker["concurrentWorkspace"], "share")
-        self.assertEqual(worker["effectiveProvider"], "google")
-        self.assertEqual(worker["promptPath"], str(ROOT / "agents" / "worker.md"))
-        self.assertFalse(worker["requiresCliPreflight"])
-        self.assertNotIn("description", worker)
-        self.assertNotIn("skill", worker)
-        self.assertEqual(worker["native"], {
-            "provider": "google",
-            "model": "gemini-helium-high",
-            "lowQuotaFallback": "claude-sonnet-5-5-high",
-        })
-        self.assertEqual(worker["cli"], {
-            "provider": "openai",
-            "binary": "codex",
-            "outerModel": "gemini-4-hydrogen-low",
-            "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-            "fallbackToNativeOnPreflightFail": True,
-            "fallbackToNativeOnTransientFailure": True,
-            "hasFallback": False,
-        })
-
-        monitor = summary["roles"]["monitor"]
-        self.assertEqual(monitor["skill"], "swarm_monitor")
-        self.assertIsNone(monitor["promptPath"])
-        self.assertNotIn("cli", monitor)
-
-        codex_reviewer = summary["roles"]["reviewer-codex"]
-        self.assertNotIn("native", codex_reviewer)
-        self.assertTrue(codex_reviewer["requiresCliPreflight"])
-
-        council = summary["reviews"]["council"]
-        self.assertNotIn("memberRoles", council)
-        self.assertNotIn("description", council)
-        self.assertEqual(council, {
-            "members": ["reviewer-codex", "reviewer-gemini", "reviewer-claude"],
-            "distinctProviders": ["openai", "google", "anthropic"],
-            "requireDistinctProviders": True,
-            "minDistinctProviders": 3,
-            "allowSameProviderFallback": False,
-            "onMissingProvider": "block",
-            "onIncomplete": "block",
-            "maxRounds": 3,
-            "requiresCliPreflight": True,
-            "cliRoles": ["reviewer-codex"],
-        })
-
-        text_res = self.invoke("summary", "--format", "text")
-        self.assertEqual(text_res.returncode, 0, text_res.stderr)
-        self.assertEqual(text_res.stderr, "")
-        text_bytes = len(text_res.stdout.encode("utf-8"))
-        normalized_text_bytes = len(text_res.stdout.replace(str(ROOT), "<ROOT>").encode("utf-8"))
-        self.assertLess(normalized_text_bytes, 2400)
-        self.assertLess(text_bytes, len(dump_res.stdout.encode("utf-8")) // 3)
-        for snippet in (
-            f"pluginRoot: {ROOT}",
-            "slots: recon=role:scout",
-            "review=review:default",
-            "council=review:council",
-            "- worker: mode=native ro=false ws=inherit cws=share provider=google",
-            "- reviewer-codex: mode=cli ro=true ws=inherit provider=openai preflight=true",
-            "- monitor:",
-            "skill=swarm_monitor",
-            "- council: members=reviewer-codex,reviewer-gemini,reviewer-claude",
-            "maxRounds=3",
-        ):
-            self.assertIn(snippet, text_res.stdout)
-
-        # Validation error preserves exit code 1 and stderr
-        self.config(self.project_config, {"slots": {"implement": "missing-role"}})
-        for fmt in ("json", "text"):
-            err_res = self.invoke("--project-config-dir", self.project_dir, "summary", "--format", fmt)
-            self.failure(err_res, 1, "project", self.project_config, "$.slots.implement", "missing or disabled")
-
-    def test_summary_custom_cli_fallback_and_null_slot(self):
-        self.config(self.user_config, {
-            "slots": {"monitor": None},
-            "roles": {
-                "worker": {
-                    "mode": "cli",
-                    "cli": {
-                        "outerModel": "gemini-4-hydrogen-low",
-                        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-                        "fallback": {
-                            "outerModel": "gemini-4-hydrogen-medium",
-                            "outerLowQuotaFallback": "claude-opus-5-5-high",
-                        },
-                    },
-                },
-            },
-        })
-        options = ("--user-config-dir", self.user_dir)
-        summary = self.success(*options, "summary", "--format", "json")
-        self.assertEqual(summary["slots"]["monitor"], {"kind": None, "target": None})
-        worker_cli = summary["roles"]["worker"]["cli"]
-        self.assertTrue(worker_cli["hasFallback"])
-        self.assertEqual(worker_cli["fallback"], {
-            "outerModel": "gemini-4-hydrogen-medium",
-            "outerLowQuotaFallback": "claude-opus-5-5-high",
-        })
-
-        text_res = self.invoke(*options, "summary", "--format", "text")
-        self.assertEqual(text_res.returncode, 0, text_res.stderr)
-        self.assertIn("monitor=none", text_res.stdout)
-        self.assertIn("fallback=true", text_res.stdout)
-        self.assertIn("fallbackOuter=gemini-4-hydrogen-medium", text_res.stdout)
-        self.assertIn("fallbackOuterFallback=claude-opus-5-5-high", text_res.stdout)
-
-    def test_summary_native_partial_empty_cli_and_single_line_escaping(self):
-        self.config(self.user_config, {
-            "roles": {
-                "scout": {
-                    "cli": {},
-                },
-            },
-        })
-        self.config(self.project_config, {
-            "roles": {
-                "plan": {
-                    "native": {
-                        "model": "gemini-4-neon-high\n## injected-section\r\nfake=1",
-                        "lowQuotaFallback": "v\u0085## Injected Section\u0085tail",
-                    },
-                },
-            },
-        })
-        options = ("--user-config-dir", self.user_dir, "--project-config-dir", self.project_dir)
-        summary = self.success(*options, "summary", "--format", "json")
-        self.assertEqual(summary["roles"]["scout"]["mode"], "native")
-        self.assertEqual(summary["roles"]["scout"]["cli"], {
-            "fallbackToNativeOnPreflightFail": False,
-            "fallbackToNativeOnTransientFailure": False,
-            "hasFallback": False,
-        })
-
-        text_res = self.invoke(*options, "summary", "--format", "text")
-        self.assertEqual(text_res.returncode, 0, text_res.stderr)
-        self.assertIn("- scout: mode=native", text_res.stdout)
-        self.assertIn(
-            "model=gemini-4-neon-high\\n## injected-section\\r\\nfake=1",
-            text_res.stdout,
-        )
-        self.assertIn(
-            "fallback=v\\u0085## Injected Section\\u0085tail",
-            text_res.stdout,
-        )
-        self.assertFalse(
-            any(
-                line.startswith("## injected-section") or line.startswith("## Injected Section")
-                for line in text_res.stdout.splitlines()
-            )
-        )
-        plan_lines = [line for line in text_res.stdout.splitlines() if line.startswith("- plan: ")]
-        self.assertEqual(len(plan_lines), 1)
-
-    def test_summary_cli_cross_provider_override_null_clearing_and_native_provider(self):
-        self.config(self.user_config, {
-            "roles": {
-                "worker": {
-                    "mode": "cli",
-                    "cli": {
-                        "outerModel": "gemini-4-hydrogen-low",
-                        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-                        "fallback": {
-                            "provider": "google",
-                            "binary": "gemini",
-                            "args": ["-p"],
-                            "promptInput": "arg",
-                            "outerModel": "gemini-4-neon-high",
-                            "outerLowQuotaFallback": None,
-                        },
-                    },
-                },
-            },
-        })
-        options = ("--user-config-dir", self.user_dir)
-        summary = self.success(*options, "summary", "--format", "json")
-        worker_cli = summary["roles"]["worker"]["cli"]
-        self.assertEqual(worker_cli["fallback"], {
-            "provider": "google",
-            "binary": "gemini",
-            "outerModel": "gemini-4-neon-high",
-            "outerLowQuotaFallback": None,
-        })
-
-        text_res = self.invoke(*options, "summary", "--format", "text")
-        self.assertEqual(text_res.returncode, 0, text_res.stderr)
-        self.assertIn("nativeProvider=google model=gemini-helium-high", text_res.stdout)
-        self.assertIn("fallbackProvider=google", text_res.stdout)
-        self.assertIn("fallbackBin=gemini", text_res.stdout)
-        self.assertIn("fallbackOuter=gemini-4-neon-high", text_res.stdout)
-        self.assertIn("fallbackOuterFallback=none", text_res.stdout)
+    def test_resolve_rejects_missing_static_agent_prompt(self):
+        bindings = self.bindings()
+        empty_plugin = self.tmp / "empty-plugin"
+        empty_plugin.mkdir()
+        with patch.object(resolve_roles, "PLUGIN_ROOT", empty_plugin):
+            with self.assertRaisesRegex(ConfigError, "static agent prompt is missing or inaccessible"):
+                resolve(bindings, "worker")
 
 
 if __name__ == "__main__":

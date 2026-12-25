@@ -1,652 +1,171 @@
 # AGY Fleet
 
-AGY Fleet is a portable agy plugin. It combines single-file, on-demand Swarm
-Coordinator rules (`rules/swarm-addon.md`), `PreInvocation` bootstrap
-acceleration, four specialized agent prompts (`scout`, `plan`, `worker`,
-`reviewer`), 8 on-demand playbooks, 12 standalone engineering skills, and Schema
-v2 dynamic `native` / `cli` role execution. Swarm coordination starts when you
-invoke `/swarm` or resume an active Swarm.
+AGY Fleet is an agy plugin for on-demand Swarm coordination. Bind each role
+straight to a host model, or explicitly select a CLI-backed worker or reviewer.
 
-## Install and migrate
+## Get started
 
-If either predecessor is installed, disable it with agy before installing
-AGY Fleet to avoid duplicate rules, skills, and agents. You can also uninstall it
-with `agy plugin uninstall <name>`.
-
-```sh
-agy plugin disable swarm-addon
-agy plugin disable subagent-roles
-```
-
-Install the plugin from its GitHub repository (preferred).
+If you still use either predecessor (`swarm-addon` or `subagent-roles`), disable
+it with `agy plugin disable <name>` before installing to avoid duplicate rules,
+skills, or agents.
 
 ```sh
 agy plugin install https://github.com/lfld287/agy-fleet
-```
-
-You can also install the plugin from its local directory.
-
-```sh
+# Or install a local checkout:
 agy plugin install /path/to/agy-fleet
 ```
 
-## Architecture (Schema v2)
+Start a task with `/swarm <task>`; an active Swarm can also be resumed. Ordinary
+chat does not start a Swarm. The default roles are Native: `scout` investigates,
+`plan` designs, `worker` implements, `reviewer` reviews, and `monitor` is used
+only when needed. Simple tasks can skip investigation, planning, and review when
+those steps are not warranted. The [Coordinator rules](rules/swarm-addon.md)
+route to [playbooks](playbooks/) and [engineering skills](skills/) as needed.
+Skills can also be invoked explicitly; they do not auto-trigger in ordinary chat.
 
-AGY Fleet Schema v2 (`"schemaVersion": 2`, v1 is no longer supported) removes all
-CLI-specific hardcoding. Every role runs in `"native"` or `"cli"` mode:
+When review is warranted, the default is one `reviewer`. Ask for specific
+reviewers if you need separate perspectives. Explicit [`/council`](skills/council/SKILL.md)
+requires `reviewer`, `reviewer-claude`, and `reviewer-codex` to cover three
+verified providers; it stops if that coverage is unavailable. Ordinary review
+does not invoke the council or start a CLI automatically.
 
-- **`mode: "native"`**: Runs directly on a native host model (`native.model`).
-- **`mode: "cli"`**: Uses a thin Swarm outer driver (default
-  `outerModel: "gemini-4-hydrogen-low"`, reusing Swarm native
-  `concurrentWorkspace: "share"` for isolated concurrent writes) that invokes
-  the unified deterministic runner `scripts/run-cli.sh`. Session-level readiness
-  checks run through `scripts/preflight-cli.sh`.
+## Bind a host model
 
-### Role configuration and 3-layer merge
+The files are flat JSON objects, loaded in this order:
 
-AGY Fleet merges three layers in order of increasing priority:
+1. Plugin [`config/roles.default.json`](config/roles.default.json).
+2. `roles.json` under `$AGY_FLEET_USER_CONFIG_DIR` (defaults to `~/.gemini/config/agy-fleet`).
+3. `.agents/agy-fleet/roles.json` at the Git root (or the working directory outside Git).
 
-1. Plugin defaults in [`config/roles.default.json`](config/roles.default.json)
-2. User overrides in `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`
-3. Project overrides in `<repo>/.agents/agy-fleet/roles.json`
+A later file replaces the **whole value** for a role ID. Omit a key to leave its
+binding unchanged; use `null` to disable it. Project files may only contain
+Native strings or `null`, and may not override or disable an existing CLI binding.
 
-Relative `prompt` names resolve under `agents/` in those same layer
-directories (project -> user -> plugin root).
+For example, to switch the project's regular worker and add a selectable variant,
+put this in `.agents/agy-fleet/roles.json`:
 
-**Project-layer `cli` security boundary:** By default, project-level
-`<repo>/.agents/agy-fleet/roles.json` is forbidden from defining or overriding any
-non-`null` `roles.*.cli` block (preventing untrusted repositories from
-injecting arbitrary shell commands or overriding controlled tool settings); only
-the plugin default and user layers are trusted for `cli` definitions. Project
-overrides may still change `mode` (switching between default/user-defined
-`native` and `cli`), `native`, `prompt`, `reviews`, `slots`, or set
-`"cli": null`. To explicitly allow project-level `roles.*.cli`, pass
-`--allow-project-cli` to `resolve-roles.sh` / `preflight-cli.sh` / `run-cli.sh`
-or set `AGY_FLEET_ALLOW_PROJECT_CLI=1`. This opt-in also applies to project-level
-`fallback` overrides.
+```json
+{
+  "worker": "google/gemini-helium-medium",
+  "worker-claude": "anthropic/claude-sonnet-5-5-high"
+}
+```
 
-**Built-in slots:**
-- Role slots (`ROLE_SLOTS`): `recon`, `plan` (bidirectional, see below), `implement`, `monitor`
-- Review slots (`REVIEW_SLOTS`): `review`, `interrogate`, `council` (all three bidirectional, see below)
-- Bidirectional slots (`plan`, `review`, `interrogate`, `council`): each accepts either a single readonly role (`roles.*`) or a multi-member review/design group (`reviews.*`). Defining the same ID in both `roles` and `reviews` for a bidirectional slot fails validation as ambiguous. When consuming `resolve-roles.sh slot <name>`, inspect the returned `kind` (`"role"` or `"review"`) to read `role` vs `review` (and pass `--role <role.id>` vs `--review <review.id>` to `preflight-cli.sh` when `requiresCliPreflight` is true).
+A Native string is `provider/host-model-id`. Use an ID available in your agy host;
+the binding does not install a model or grant access to it. Native IDs are
+`scout`, `plan`, `worker`, `reviewer`, `monitor`, or a hyphen-suffixed variant of
+one of them. Ask for a variant by ID; adding it does not change the base role.
+Role prompts come from the plugin's static `agents/*.md`, not configuration files.
 
-When a user explicitly requests review by a specific CLI tool (such as `codex`,
-`pi`, `omp`, or `claude`), resolve it directly via `resolve-roles.sh role <id>`
-or a custom `review <id>` entry rather than a dedicated built-in slot.
-
-The default `roles.default.json` configures `scout` in Native mode
-(`gemini-helium-medium`) and `worker` in Native mode
-(`gemini-helium-high`) with an opt-in Codex CLI preset (`mode: "cli"`,
-Codex inline args, `outerModel: "gemini-4-hydrogen-low"`, with Native
-fallback), and enables `reviewer-codex` (Codex inline read-only args,
-`outerModel: "gemini-4-hydrogen-low"`, used in `council`) as a built-in CLI
-role. Both `cli` blocks ship with `"fallback": null`.
-
-### Resolver commands
-
-Role resolution requires Bash and Python 3.9+. From the plugin root, use
-`--cwd` to select the project configuration:
+The helper scripts require Bash and Python 3.9+. From the plugin root:
 
 ```sh
 scripts/resolve-roles.sh --cwd /path/to/repo validate
-scripts/resolve-roles.sh --cwd /path/to/repo summary --format text
-scripts/resolve-roles.sh --cwd /path/to/repo summary --format json
-scripts/resolve-roles.sh --cwd /path/to/repo dump
-scripts/resolve-roles.sh --cwd /path/to/repo role worker
-scripts/resolve-roles.sh --cwd /path/to/repo slot implement
-scripts/resolve-roles.sh --cwd /path/to/repo review council
-scripts/resolve-roles.sh --cwd /path/to/repo cli-roles --format json
-scripts/resolve-roles.sh --cwd /path/to/repo cli-roles --format lines
+scripts/resolve-roles.sh --cwd /path/to/repo summary
+scripts/resolve-roles.sh --cwd /path/to/repo role worker-claude
 ```
 
-Use `summary [--format json|text]` for a compact overview of resolved roles,
-slots, and reviews (defaults to `json`; use `--format text` as the recommended
-fallback when the `PreInvocation` hook did not inject a bootstrap snapshot), and
-`dump` when full resolved JSON is needed.
+`summary` is text (`--format text` is optional) and shows only the five base
+roles, including unavailable ones. `role ID` returns JSON for one binding.
+Invalid role IDs exit `1`, and missing or disabled roles exit `3` across
+`resolve-roles.sh`, `preflight-cli.sh`, and `run-cli.sh`.
 
-### Single-file rules and `PreInvocation` bootstrap
+## Use a CLI explicitly
 
-All Swarm Coordinator rules, hard guardrails, role/preflight procedures, and
-routing tables live in a single file: [rules/swarm-addon.md](rules/swarm-addon.md)
-(eliminating two-hop indirection). When the `PreInvocation` hook (`hooks.json`
-and `scripts/swarm-bootstrap-hook.sh`) injects `[AGY_FLEET_SWARM_BOOTSTRAP]`
-with the rules, effective role summary, and `git status` snapshot, the
-Coordinator short-circuits and skips re-reading `rules/swarm-addon.md` or
-re-running `resolve-roles.sh summary`/`dump`.
-
-In single-agent mode, the host's `invoke_subagent` discovery is limited to the
-plugin's static `agents/*.md` files. Custom roles in `roles.json` are available
-to Swarm and other dispatch that uses `resolve-roles.sh`.
-
-## Dynamic CLI configuration (`roles.*.cli`)
-
-A role with `"mode": "cli"` defines its behavior under `roles.<id>.cli`:
-
-| Field | Description |
-|---|---|
-| `provider` | Underlying model provider identifier (e.g., `"openai"`, `"anthropic"`, `"google"`) — must name the model provider rather than the CLI tool name, as it is used for heterogeneous review provider counting |
-| `binary` | Primary executable name or path; supports `{pluginRoot}` placeholder |
-| `fallbackBinaries` | Ordered fallback executable paths checked if `binary` is not on `PATH` |
-| `args` | Base CLI arguments; supports `{workdir}`, `{binary}`, and `{pluginRoot}` placeholders |
-| `nonGitArgs` | Extra arguments appended automatically when `--cwd` is outside a Git worktree |
-| `extraDirArgs` | Argument template per `--add-dir`; supports `{dir}` placeholder |
-| `promptInput` | `"stdin"` or `"arg"` |
-| `stdinArg` | Optional flag/token appended when `promptInput` is `"stdin"` (e.g., `"-"`) |
-| `promptPrefixArgs` | Arguments placed immediately before the prompt argument when `promptInput` is `"arg"` |
-| `env` | Map of environment variables injected when executing the CLI |
-| `timeoutSeconds` | Per-invocation wall-clock timeout in seconds |
-| `preflight` | Object `{command, outputContains, env, timeoutSeconds}` for `preflight-cli.sh` |
-| `outerModel` | **Required** when `mode: "cli"` (the resolver does not auto-fill a default; `config/roles.default.json` uses `"gemini-4-hydrogen-low"`) |
-| `outerLowQuotaFallback` | Fallback outer driver model on quota exhaustion |
-| `fallbackToNativeOnPreflightFail` | Whether Coordinator may fall back to `native` if preflight fails and no CLI fallback is usable |
-| `fallbackToNativeOnTransientFailure` | Whether Coordinator may fall back to `native` on zero-diff transient failure if no CLI fallback is usable |
-| `fallback` | Optional object for `CLI_PROFILE: fallback`. Inherits same-binary settings or isolates cross-binary settings. No nested `fallback` or `fallbackToNativeOn*` keys. |
-
-### Profile inheritance
-
-`CLI_PROFILE: default` uses the base `cli`. A missing or `null`
-`cli.fallback` means there is no CLI-level fallback.
-
-`fallback` accepts only `provider`, `binary`, `fallbackBinaries`,
-`args`, `nonGitArgs`, `extraDirArgs`, `promptInput`, `stdinArg`,
-`promptPrefixArgs`, `env`, `timeoutSeconds`, `preflight`, `outerModel`, and
-`outerLowQuotaFallback`.
-`fallbackToNativeOnPreflightFail` and `fallbackToNativeOnTransientFailure`
-belong on the base `cli` only.
-
-- **Same binary** (omitted `binary` or the same value as the base): omitted
-  fields inherit from the base. An explicit list replaces the entire list
-  (`args`, `fallbackBinaries`, `nonGitArgs`, `extraDirArgs`,
-  `promptPrefixArgs`); `null` clears it to `[]`. An `env`
-  object merges into the base environment, with overrides winning; `env: null`
-  clears the configured map to `{}`. A `preflight` object replaces the entire
-  check; `preflight: null` clears it.
-- **Different binary:** start with empty `fallbackBinaries`, `args`,
-  `nonGitArgs`, `extraDirArgs`, `promptPrefixArgs`, and `env`, and no `stdinArg`
-  or `preflight`. Only
-  `provider`, `promptInput`, `timeoutSeconds`, `outerModel`, and
-  `outerLowQuotaFallback` inherit. Set `provider` explicitly if the new command
-  uses a different model provider.
-- In either case, `stdinArg: null` and `outerLowQuotaFallback: null` clear
-  those fields; `timeoutSeconds: null` inherits the base timeout. When
-  `promptInput` changes to `arg`, an omitted `stdinArg` is cleared. When it
-  changes to `stdin`, omitted `promptPrefixArgs` are cleared.
-
-### Coordinator fallback
-
-The Coordinator owns every retry and profile change. The runner and outer
-worker/reviewer do not retry or switch profiles on their own.
-
-1. **Outer model low quota:** switch only the outer model in place with
-   `swarm{action:"model"}`, using the active profile's `outerLowQuotaFallback`.
-   The inner profile and provider stay the same.
-2. **CLI preflight fails:** report the failure. If `cli.fallback` is configured,
-   is not already active, and the user did not lock the primary CLI tool/model,
-   preflight it with `--role <id> --profile fallback`. If it passes, use
-   `CLI_PROFILE: fallback` and the fallback profile's `outerModel`. If no CLI
-   fallback is usable, switch to Native only if `fallbackToNativeOnPreflightFail`
-   allows it, a `native` configuration exists, and the user did not lock CLI
-   execution mode. Otherwise, stop and report.
-3. **Transient inner CLI failure:** verify that the cause is transient (such as
-   quota, rate limiting, expired authentication, or temporary service
-   unavailability) and not an environment blocker. Verify zero new workspace
-   changes relative to pre-dispatch state via `git status` / `git diff` (or filesystem state in non-Git
-   directories). If any change is present, preserve the workspace and report
-   without falling back. If `cli.fallback` is configured, is not already active, and
-   the user did not lock the primary CLI tool/model, preflight it first and
-   switch to it and its `outerModel` if it passes. If no CLI fallback is usable,
-   switch to Native only if `fallbackToNativeOnTransientFailure` allows it, a
-   `native` configuration exists, and the user did not lock CLI execution mode.
-
-The primary CLI tool/model lock blocks `cli.fallback`; the CLI execution mode
-lock blocks Native fallback. Review fallback must also preserve the configured
-provider coverage:
-when `requireDistinctProviders: true`, `resolve_review` checks distinct
-providers for `cli.fallback.provider` as well as the base providers. Use the
-effective `provider` in the result summary to verify actual coverage and honor
-the review's fallback constraints.
-
-## Preflight and runner scripts
-
-### `scripts/preflight-cli.sh`
-
-Run session-level read-only preflight checks when resolved roles or reviews have
-`requiresCliPreflight: true` (inspect active CLI roles via `cliRoles`):
+`worker-codex` and `reviewer-codex` are built-in opt-in roles. For example, ask
+`/swarm Review the current diff with reviewer-codex`. Install and authenticate
+that CLI separately. The Coordinator preflights the requested CLI role before
+dispatch; a failure does not switch tools or models. To run the same helpers
+manually from the plugin root:
 
 ```sh
-scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex --profile default
-scripts/preflight-cli.sh --cwd /path/to/repo --review council
-scripts/preflight-cli.sh --cwd /path/to/repo --all --profile all
+scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex
+printf '%s\n' 'Review the current diff without modifying files.' |
+  scripts/run-cli.sh --cwd /path/to/repo --role reviewer-codex
 ```
 
-`--profile {default,fallback,all}` selects checks for the targeted CLI
-roles. `default` (the default) checks the base CLI. With `fallback`,
-explicit `--role <ROLE_ID>` targeting exits `2` with an error if a targeted CLI
-role has no `cli.fallback` configured. Batch `--review <REVIEW_ID>` and `--all`
-preflight only the targeted CLI roles that configure `cli.fallback`, skipping
-unconfigured roles. If none configure it, the script prints a skip notice and
-exits `0`. The `all` profile checks the base plus configured variants, skipping
-absent or `null` variants. Cache successful checks per `(ROLE_ID, profile)`
-for the session.
+The runner reads the task from stdin and supports `--timeout` and `--add-dir`
+for applicable roles (readonly `reviewer-*` roles reject `--add-dir`). It emits
+an `AGY_FLEET_CLI_RESULT_JSON` result block when the CLI command finishes or
+times out. See the [CLI guide](scripts/CLI.md) for dispatch and checks.
+A read-only role is not a sandbox: configure the CLI's own permissions and verify
+the worktree when a review must not change it.
 
-Exit codes: `0` passed or skipped, `1` preflight or config failure, `2` invalid
-arguments or fallback not configured for an explicit `--role` target, `3`
-missing or disabled role/review, `127` executable not found.
+To define a custom CLI role, put an object directly under a `worker-*` or
+`reviewer-*` key in your **user** `roles.json` (example below). Set `provider`
+to the **inner model provider**, not the CLI name, and set `outerModel` to the
+host model ID that drives the CLI. The other required fields are `binary` and
+`args`. Optional fields are `nonGitArgs`, `extraDirArgs`, `promptInput`,
+`stdinArg`, `promptPrefixArgs`, `env`, `timeoutSeconds`, and `preflight`.
+`args` is an argv array, not a shell command. Readonly `reviewer-*` CLI roles
+may not configure `extraDirArgs` or write-permission / write-sandbox flags. CLI definitions can execute local
+programs, including preflight commands. Trust the plugin and user definitions
+before using them; never copy unknown binaries, arguments, or environment values
+into your user file. There is no opt-in for project CLI or project prompts.
 
-### `scripts/run-cli.sh`
+## Migrate from Schema v2
 
-Executed by the thin Swarm outer driver (`agents/worker.md` or
-`agents/reviewer.md`) in `执行模式: CLI`, reading the self-contained prompt from
-stdin:
-
-```sh
-scripts/run-cli.sh \
-  --role '<ROLE_ID>' \
-  --cwd '<WORKDIR>' \
-  [--profile {default,fallback}] \
-  [--add-dir '<DIR>' ...] \
-  [--timeout <SEC>]
-```
-
-`--profile {default,fallback}` defaults to `default`. Requesting `fallback`
-without configured `cli.fallback` exits `2`. `run-cli.sh` never automatically
-retries or falls back.
-
-`run-cli.sh` resolves the binary, injects Git/non-Git and `--add-dir` flags,
-enforces process-group timeouts, detects empty output on `readonly` roles,
-trims oversized output, and emits a trailing machine-readable block
-(read-only enforcement relies on the inner CLI's tool/sandbox constraints, and
-Coordinator verifies actual workspace changes with `git status` / `git diff`):
-
-```text
---- AGY_FLEET_CLI_RESULT_JSON ---
-{"role":"worker","binary":"codex","profile":"default","effectiveProfile":"default","provider":"openai","exitCode":0,"timedOut":false,"durationMs":1234,"emptyOutput":false,"workdir":"..."}
-```
-
-`profile` records what was requested; `effectiveProfile` records what ran.
-`provider` is from the effective profile. These are read-only verification
-fields.
-
-Exit codes:
-- `0`: Success
-- `1`: CLI non-zero exit or configuration error
-- `2`: Invalid arguments or requested fallback not configured
-- `3`: Role missing or disabled
-- `5`: `readonly` role produced empty output (`emptyOutput`; must mark `未审完:`)
-- `124`: Timed out (process group terminated)
-- `127`: Executable not found
-- `128+N`: Terminated by an external signal (`SIGTERM`/`SIGINT`); process group is cleaned up and `run-cli.sh` exits immediately without necessarily printing `AGY_FLEET_CLI_RESULT_JSON`
-
-## Copy-paste `roles.json` snippets
-
-Add any of the following snippets to `${AGY_FLEET_USER_CONFIG_DIR:-$HOME/.gemini/config/agy-fleet}/roles.json`
-or `<repo>/.agents/agy-fleet/roles.json` (`"schemaVersion": 2`; note that
-project-level `roles.*.cli` definitions require `--allow-project-cli` or
-`AGY_FLEET_ALLOW_PROJECT_CLI=1`).
-
-> **Note on `cli.provider`:** Always set `cli.provider` to the underlying
-> model provider (such as `"anthropic"` for Claude models or `"openai"` for GPT
-> models), **not** the CLI tool name (`"pi"`, `"omp"`, etc.), because AGY Fleet
-> uses `cli.provider` to count distinct providers in heterogeneous reviews.
-
-### Codex (`codex exec`)
-
-The CLI fallback uses Pi with an Anthropic model. Codex-specific arguments,
-paths, and preflight do not carry over to Pi.
+Back up each old file and replace its contents manually. Old schemas are
+rejected with a migration error; the plugin does not rewrite your files.
+For example, an old **user** `roles.json` could look like this:
 
 ```json
 {
   "schemaVersion": 2,
   "roles": {
-    "worker-codex": {
-      "description": "Implementation worker via Codex CLI",
-      "prompt": "worker.md",
-      "readonly": false,
-      "workspace": "inherit",
-      "concurrentWorkspace": "share",
-      "mode": "cli",
-      "native": {
-        "provider": "google",
-        "model": "gemini-helium-high",
-        "lowQuotaFallback": "claude-sonnet-5-5-high"
-      },
-      "cli": {
-        "provider": "openai",
-        "binary": "codex",
-        "fallbackBinaries": ["~/.local/bin/codex"],
-        "args": [
-          "exec",
-          "--ephemeral",
-          "--color", "never",
-          "-s", "workspace-write",
-          "-c", "approval_policy=\"never\"",
-          "-c", "model=\"gpt-6.2-sol\"",
-          "-c", "model_reasoning_effort=\"high\"",
-          "-C", "{workdir}"
-        ],
-        "nonGitArgs": ["--skip-git-repo-check"],
-        "extraDirArgs": ["--add-dir", "{dir}"],
-        "promptInput": "stdin",
-        "stdinArg": "-",
-        "promptPrefixArgs": [],
-        "env": {},
-        "timeoutSeconds": 600,
-        "preflight": {
-          "command": ["{binary}", "login", "status"],
-          "outputContains": "Logged in",
-          "env": {},
-          "timeoutSeconds": 10
-        },
-        "fallback": {
-          "provider": "anthropic",
-          "binary": "pi",
-          "args": ["-p", "--no-session", "--model", "anthropic/claude-sonnet-4-5"],
-          "promptInput": "arg",
-          "promptPrefixArgs": ["--"],
-          "preflight": {
-            "command": ["{binary}", "--version"],
-            "timeoutSeconds": 5
-          }
-        },
-        "outerModel": "gemini-4-hydrogen-low",
-        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-        "fallbackToNativeOnPreflightFail": true,
-        "fallbackToNativeOnTransientFailure": true
-      }
-    }
-  }
-}
-```
-
-### Pi (`pi -p`)
-
-The worker uses a same-binary fallback to OpenAI. The fallback profile
-replaces the whole `args` list and inherits Pi's prompt handling and
-preflight.
-
-```json
-{
-  "schemaVersion": 2,
-  "roles": {
-    "worker-pi": {
-      "description": "Implementation worker via Pi CLI",
-      "prompt": "worker.md",
-      "readonly": false,
-      "workspace": "inherit",
-      "concurrentWorkspace": "share",
-      "mode": "cli",
-      "native": {
-        "provider": "google",
-        "model": "gemini-helium-high",
-        "lowQuotaFallback": "claude-sonnet-5-5-high"
-      },
-      "cli": {
-        "provider": "anthropic",
-        "binary": "pi",
-        "fallbackBinaries": [],
-        "args": ["-p", "--no-session", "--model", "anthropic/claude-sonnet-4-5"],
-        "nonGitArgs": [],
-        "extraDirArgs": [],
-        "promptInput": "arg",
-        "stdinArg": null,
-        "promptPrefixArgs": ["--"],
-        "env": {},
-        "timeoutSeconds": 600,
-        "preflight": {
-          "command": ["{binary}", "--version"],
-          "env": {},
-          "timeoutSeconds": 5
-        },
-        "outerModel": "gemini-4-hydrogen-low",
-        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-        "fallbackToNativeOnPreflightFail": true,
-        "fallbackToNativeOnTransientFailure": true,
-        "fallback": {
-          "provider": "openai",
-          "args": ["-p", "--no-session", "--model", "openai/gpt-5.2"]
-        }
-      }
+    "reviewer-gemini": {
+      "prompt": "reviewer.md", "readonly": true, "mode": "native",
+      "native": {"provider": "google", "model": "gemini-4-neon-xhigh"}
     },
-    "reviewer-pi": {
-      "description": "Read-only reviewer via Pi CLI",
-      "prompt": "reviewer.md",
-      "readonly": true,
-      "workspace": "inherit",
-      "mode": "cli",
+    "reviewer-local": {
+      "prompt": "reviewer.md", "readonly": true, "mode": "cli",
       "cli": {
-        "provider": "anthropic",
-        "binary": "pi",
-        "fallbackBinaries": [],
-        "args": [
-          "-p",
-          "--no-session",
-          "--tools", "read,grep,find,ls",
-          "--model", "anthropic/claude-opus-4-5"
-        ],
-        "nonGitArgs": [],
-        "extraDirArgs": [],
-        "promptInput": "arg",
-        "stdinArg": null,
-        "promptPrefixArgs": ["--"],
-        "env": {},
-        "timeoutSeconds": 300,
-        "preflight": {
-          "command": ["{binary}", "--version"],
-          "env": {},
-          "timeoutSeconds": 5
-        },
-        "outerModel": "gemini-4-hydrogen-low",
-        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-        "fallbackToNativeOnPreflightFail": false,
-        "fallbackToNativeOnTransientFailure": false
+        "provider": "openai", "binary": "codex", "args": ["exec", "-s", "read-only"],
+        "outerModel": "gemini-4-hydrogen-low", "stdinArg": "-"
       }
     }
-  }
+  },
+  "slots": {"review": "reviewer-gemini"}
 }
 ```
 
-### OMP (`omp -p`)
+Replace it with:
 
 ```json
 {
-  "schemaVersion": 2,
-  "roles": {
-    "worker-omp": {
-      "description": "Implementation worker via OMP CLI",
-      "prompt": "worker.md",
-      "readonly": false,
-      "workspace": "inherit",
-      "concurrentWorkspace": "share",
-      "mode": "cli",
-      "native": {
-        "provider": "google",
-        "model": "gemini-helium-high",
-        "lowQuotaFallback": "claude-sonnet-5-5-high"
-      },
-      "cli": {
-        "provider": "openai",
-        "binary": "omp",
-        "fallbackBinaries": ["~/.local/bin/omp"],
-        "args": ["-p", "--no-session", "--cwd", "{workdir}", "--model", "openai/gpt-5.2"],
-        "nonGitArgs": [],
-        "extraDirArgs": ["--add-dir", "{dir}"],
-        "promptInput": "arg",
-        "stdinArg": null,
-        "promptPrefixArgs": [],
-        "env": {},
-        "timeoutSeconds": 600,
-        "preflight": {
-          "command": ["{binary}", "--version"],
-          "env": {},
-          "timeoutSeconds": 5
-        },
-        "outerModel": "gemini-4-hydrogen-low",
-        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-        "fallbackToNativeOnPreflightFail": true,
-        "fallbackToNativeOnTransientFailure": true
-      }
-    }
+  "reviewer": "google/gemini-4-neon-xhigh",
+  "reviewer-local": {
+    "provider": "openai",
+    "binary": "codex",
+    "args": ["exec", "-s", "read-only"],
+    "outerModel": "gemini-4-hydrogen-low",
+    "promptInput": "stdin",
+    "stdinArg": "-"
   }
 }
 ```
 
-### Claude Code (`claude -p`)
+Use `reviewer` in place of the old default `reviewer-gemini`. If an old `worker`
+had a CLI preset, bind `worker` to its Native model and put the CLI settings in
+an explicitly selected `worker-*` entry. Do not carry over `schemaVersion`,
+`roles`, `slots`, `reviews`, custom prompts, profiles, or fallback settings.
+Remove obsolete script flags such as `--profile` and `--allow-project-cli`;
+`AGY_FLEET_ALLOW_PROJECT_CLI` no longer enables project CLI definitions.
+`AGY_FLEET_PROJECT_CONFIG_DIR` and nested `.agents/agy-fleet/roles.json` files
+in subdirectories no longer take effect; project config is always read from
+`<project_root>/.agents/agy-fleet/roles.json`, where `<project_root>` is the
+nearest ancestor of `cwd` containing `.git` (or `cwd` itself outside Git). Move
+any CLI definitions out of project files after checking that you trust them.
+Run `validate` and `summary` against the migrated project before dispatch.
 
-```json
-{
-  "schemaVersion": 2,
-  "roles": {
-    "worker-claude": {
-      "description": "Implementation worker via Claude Code CLI",
-      "prompt": "worker.md",
-      "readonly": false,
-      "workspace": "inherit",
-      "concurrentWorkspace": "share",
-      "mode": "cli",
-      "native": {
-        "provider": "google",
-        "model": "gemini-helium-high",
-        "lowQuotaFallback": "claude-sonnet-5-5-high"
-      },
-      "cli": {
-        "provider": "anthropic",
-        "binary": "claude",
-        "fallbackBinaries": ["~/.local/bin/claude"],
-        "args": ["-p", "--output-format", "text"],
-        "nonGitArgs": [],
-        "extraDirArgs": ["--add-dir", "{dir}"],
-        "promptInput": "stdin",
-        "stdinArg": null,
-        "promptPrefixArgs": [],
-        "env": {},
-        "timeoutSeconds": 600,
-        "preflight": {
-          "command": ["{binary}", "--version"],
-          "env": {},
-          "timeoutSeconds": 5
-        },
-        "outerModel": "gemini-4-hydrogen-low",
-        "outerLowQuotaFallback": "claude-sonnet-5-5-high",
-        "fallbackToNativeOnPreflightFail": true,
-        "fallbackToNativeOnTransientFailure": true
-      }
-    }
-  }
-}
-```
+## Bootstrap and host boundaries
 
-## Migrating from Schema v1 to Schema v2
+On a supported host, the `PreInvocation` hook can inject the Coordinator rules,
+a five-role summary, and a `git status` snapshot for the initial top-level
+`/swarm` invocation. The snapshots are data, not instructions. The hook does
+not preflight or launch CLI roles. Without the bootstrap, the Coordinator reads
+[the rules](rules/swarm-addon.md) and runs `summary` as needed. A configuration
+error must be fixed before dispatch, not treated as permission to pick a fallback.
 
-Schema v1 configurations are no longer supported. Update your user and project
-`roles.json` files as follows:
-
-| Schema v1 (removed) | Schema v2 (current) |
-|---|---|
-| `"schemaVersion": 1` (or omitted) | `"schemaVersion": 2` (required in `config/roles.default.json`; optional in user/project overrides, must be `2` if set) |
-| `"mode": "codex"` and `"codex": { "profile", "sandbox", ... }` | `"mode": "cli"` and `"cli": { "provider", "binary", "args", ... }` |
-| `templates/codex/*.config.toml` + `setup-codex.sh` | Inline CLI arguments and flags in `roles.*.cli.args` (no template files) |
-| `scripts/check-codex.sh` | `scripts/preflight-cli.sh` using `roles.*.cli.preflight` |
-| `resolve-roles.sh codex-profiles` | `resolve-roles.sh cli-roles [--format json\|lines]` |
-| `requiresCodexPreflight` / `codexProfiles` | `requiresCliPreflight` / `cliRoles` |
-| `slots.codexReview` / `reviews.codex` | Resolve directly via `resolve-roles.sh role <id>` or custom `review <id>` |
-| Brief marker `执行模式: Codex` + `PROFILE` / `SANDBOX` | Brief marker `执行模式: CLI` + `ROLE_ID` + `PLUGIN_ROOT` |
-
-## Playbooks and engineering skills
-
-The built-in router in [rules/swarm-addon.md](rules/swarm-addon.md) indexes
-eight [on-demand playbooks](playbooks/) as optional
-references rather than mandatory pre-reads. Read a matching playbook only for
-complex, cross-boundary, or high-risk work that needs domain-specific gates;
-simple, well-scoped tasks can skip playbooks (as well as unnecessary `scout`,
-`plan`, or `reviewer` stages) and go straight to sliced `worker` dispatch under
-the standard `swarm-addon` rules.
-
-Twelve engineering skills (all configured with `disable-model-invocation: true`
-so they do not auto-trigger in normal conversations; loaded via `rules/swarm-addon.md`
-inside `/swarm` or invoked explicitly via `/<skill>`) cover review-fix-review
-convergence loops (`polish`), code tracing (`how`), design history (`why`),
-system explanation (`teach`), architecture (`architect`), change impact
-(`blast-radius`), design critique (`interrogate`), editing (`unslop`), context
-recovery (`ketchup`), course correction (`correct`), requirements refinement
-(`sharpen`), and multi-provider iterative review (`council`).
-
-## Verification
-
-```sh
-agy plugin validate --strict /path/to/agy-fleet
-python3 -B -m unittest discover -s tests -v
-```
-
-## Directory structure
-
-```text
-agy-fleet/
-├── .gitignore
-├── hooks.json
-├── plugin.json
-├── README.md
-├── agents/
-│   ├── scout.md
-│   ├── plan.md
-│   ├── worker.md
-│   └── reviewer.md
-├── config/
-│   └── roles.default.json
-├── playbooks/
-│   ├── authoring-a-skill.md
-│   ├── bug-fix.md
-│   ├── feature.md
-│   ├── investigation.md
-│   ├── perf-issue.md
-│   ├── pr-review.md
-│   ├── prototype.md
-│   └── refactoring.md
-├── rules/
-│   └── swarm-addon.md
-├── scripts/
-│   ├── lib/
-│   │   ├── resolve_roles.py
-│   │   ├── run_cli.py
-│   │   └── swarm_bootstrap_hook.py
-│   ├── preflight-cli.sh
-│   ├── resolve-roles.sh
-│   ├── run-cli.sh
-│   └── swarm-bootstrap-hook.sh
-├── skills/
-│   ├── architect/
-│   │   └── SKILL.md
-│   ├── blast-radius/
-│   │   └── SKILL.md
-│   ├── correct/
-│   │   └── SKILL.md
-│   ├── council/
-│   │   └── SKILL.md
-│   ├── how/
-│   │   └── SKILL.md
-│   ├── interrogate/
-│   │   └── SKILL.md
-│   ├── ketchup/
-│   │   └── SKILL.md
-│   ├── polish/
-│   │   └── SKILL.md
-│   ├── sharpen/
-│   │   └── SKILL.md
-│   ├── teach/
-│   │   └── SKILL.md
-│   ├── unslop/
-│   │   └── SKILL.md
-│   └── why/
-│       └── SKILL.md
-└── tests/
-    ├── test_cli_runner.py
-    ├── test_resolve_roles.py
-    └── test_swarm_hook.py
-```
-
-## Optional external enhancements
-
-For explicit Orca requests, AGY Fleet uses `orchestration` for dispatch and
-`orca-cli` for worktrees, terminals, or one-way handoffs when the relevant
-skill is installed. Otherwise it follows the usual workflow for the request.
-It uses `long-answer-html` to format final reports when installed and replies
-normally when that skill is unavailable.
+In single-agent use, `invoke_subagent` discovers the plugin's static agents;
+adding an entry to `roles.json` does not register a new agent with the host.
