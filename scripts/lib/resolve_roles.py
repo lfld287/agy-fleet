@@ -166,11 +166,11 @@ def _validate_readonly_args(tagged_argv, fail):
         if arg in WRITE_PERMISSION_FLAGS:
             fail(field, "readonly reviewer roles may not configure write-permission arguments")
         if arg in ("-s", "--sandbox"):
-            if index + 1 < len(tagged_argv) and tagged_argv[index + 1][1] in WRITE_SANDBOX_MODES:
+            if index + 1 < len(tagged_argv) and tagged_argv[index + 1][1].lower() in WRITE_SANDBOX_MODES:
                 fail(field, "readonly reviewer roles may not configure write sandbox modes")
             continue
         for prefix in ("--sandbox=", "-s=", "-s"):
-            if arg.startswith(prefix) and arg[len(prefix):] in WRITE_SANDBOX_MODES:
+            if arg.startswith(prefix) and arg[len(prefix):].lower() in WRITE_SANDBOX_MODES:
                 fail(field, "readonly reviewer roles may not configure write sandbox modes")
         if arg in ("-c", "--config"):
             override = tagged_argv[index + 1][1] if index + 1 < len(tagged_argv) else ""
@@ -179,7 +179,7 @@ def _validate_readonly_args(tagged_argv, fail):
                              if arg.startswith(prefix)), "")
         key, _, value = override.partition("=")
         if (_config_atom(key) == "sandbox_mode"
-                and _config_atom(value.split("#", 1)[0]) in WRITE_SANDBOX_MODES):
+                and _config_atom(value.split("#", 1)[0]) != "read-only"):
             fail(field, "readonly reviewer roles may not configure write sandbox modes")
 
 

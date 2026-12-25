@@ -389,6 +389,7 @@ class ResolveRolesTests(unittest.TestCase):
             (self.cli(extraDirArgs=["--add-dir", "{dir}"]), ".extraDirArgs"),
             (self.cli(extraDirArgs=[]), ".extraDirArgs"),
             (self.cli(args=["exec", "-s", "workspace-write"]), ".args"),
+            (self.cli(args=["exec", "-s", "Workspace-Write"]), ".args"),
             (self.cli(args=["exec", "--sandbox", "danger-full-access"]), ".args"),
             (self.cli(args=["exec", "--sandbox=workspace-write"]), ".args"),
             (self.cli(args=["exec", "-s=danger-full-access"]), ".args"),
@@ -435,6 +436,9 @@ class ResolveRolesTests(unittest.TestCase):
     def test_readonly_reviewer_rejects_write_sandbox_config_overrides(self):
         bad_configs = (
             (self.cli(args=["-c", "sandbox_mode=workspace-write"]), ".args"),
+            (self.cli(args=["-c", "sandbox_mode=Workspace-Write"]), ".args"),
+            (self.cli(args=["-c", "sandbox_mode=custom"]), ".args"),
+            (self.cli(args=["-c", "sandbox_mode="]), ".args"),
             (self.cli(args=["--config", 'sandbox_mode = "danger-full-access"']), ".args"),
             (self.cli(args=["-c=sandbox_mode='workspace-write'"]), ".args"),
             (self.cli(args=['-csandbox_mode="""workspace-write"""']), ".args"),
@@ -460,6 +464,7 @@ class ResolveRolesTests(unittest.TestCase):
     def test_readonly_reviewer_accepts_readonly_config_overrides_and_literals(self):
         self.write(self.user, {
             "reviewer-readonly": self.cli(args=["exec", "-c", "sandbox_mode=read-only",
+                                               "-c", 'sandbox_mode="read-only"',
                                                '--config=sandbox_mode="read-only"', "-csandbox_mode='read-only'",
                                                "--config", 'some_other_key="danger-full-access"']),
             "reviewer-literal": self.cli(args=["exec", "--"], nonGitArgs=["-c", "sandbox_mode=workspace-write"],

@@ -1,48 +1,32 @@
 # AGY Fleet
 
-AGY Fleet is an agy plugin for on-demand Swarm coordination. Bind each role
-straight to a host model, or explicitly select a CLI-backed worker or reviewer.
+AGY Fleet 是用于按需协调 Swarm 的 agy 插件。你可以将每个角色直接绑定到宿主模型，或显式选择基于 CLI 的 worker 或 reviewer。
 
-## Get started
+## 快速开始
 
-If you still use either predecessor (`swarm-addon` or `subagent-roles`), disable
-it with `agy plugin disable <name>` before installing to avoid duplicate rules,
-skills, or agents.
+如果你仍在使用任一前身插件（`swarm-addon` 或 `subagent-roles`），安装前请先执行 `agy plugin disable <name>` 将其禁用，以免出现重复的规则、技能或代理。
 
 ```sh
 agy plugin install https://github.com/lfld287/agy-fleet
-# Or install a local checkout:
+# 或从本地检出安装：
 agy plugin install /path/to/agy-fleet
 ```
 
-Start a task with `/swarm <task>`; an active Swarm can also be resumed. Ordinary
-chat does not start a Swarm. The default roles are Native: `scout` investigates,
-`plan` designs, `worker` implements, `reviewer` reviews, and `monitor` is used
-only when needed. Simple tasks can skip investigation, planning, and review when
-those steps are not warranted. The [Coordinator rules](rules/swarm-addon.md)
-route to [playbooks](playbooks/) and [engineering skills](skills/) as needed.
-Skills can also be invoked explicitly; they do not auto-trigger in ordinary chat.
+通过 `/swarm <task>` 启动任务，也可以恢复活跃的 Swarm。普通聊天不会启动 Swarm。默认角色均为 Native：`scout` 负责调研、`plan` 负责设计、`worker` 负责实现、`reviewer` 负责审查，`monitor` 仅在需要时启用。无需调研、规划或审查的简单任务可以跳过对应步骤。[Coordinator 规程](rules/swarm-addon.md) 会按需路由至[剧本](playbooks/)和[工程技能](skills/)。技能也可显式调用，但不会在普通聊天中自动触发。
 
-When review is warranted, the default is one `reviewer`. Ask for specific
-reviewers if you need separate perspectives. Explicit [`/council`](skills/council/SKILL.md)
-requires `reviewer`, `reviewer-claude`, and `reviewer-codex` to cover three
-verified providers; it stops if that coverage is unavailable. Ordinary review
-does not invoke the council or start a CLI automatically.
+需要审查时，默认派发一名 `reviewer`。如需多视角审查，可点名指定具体 reviewer。显式调用 [`/council`](skills/council/SKILL.md) 时，要求 `reviewer`、`reviewer-claude` 与 `reviewer-codex` 覆盖三个已核实的不同提供方；若覆盖不足则停派。常规审查不会自动升级为 `/council` 或启动 CLI。
 
-## Bind a host model
+## 绑定宿主模型
 
-The files are flat JSON objects, loaded in this order:
+配置文件为扁平 JSON 对象，遵循三层配置信任模型，按以下顺序加载：
 
-1. Plugin [`config/roles.default.json`](config/roles.default.json).
-2. `roles.json` under `$AGY_FLEET_USER_CONFIG_DIR` (defaults to `~/.gemini/config/agy-fleet`).
-3. `.agents/agy-fleet/roles.json` at the Git root (or the working directory outside Git).
+1. 插件默认配置 [`config/roles.default.json`](config/roles.default.json)。
+2. `$AGY_FLEET_USER_CONFIG_DIR` 下的 `roles.json`（默认为 `~/.gemini/config/agy-fleet`）。
+3. Git 根目录（Git 仓库外则为当前工作目录）下的 `.agents/agy-fleet/roles.json`。
 
-A later file replaces the **whole value** for a role ID. Omit a key to leave its
-binding unchanged; use `null` to disable it. Project files may only contain
-Native strings or `null`, and may not override or disable an existing CLI binding.
+后加载的文件会对同一角色 ID 进行**整值替换**。省略某键即保持原绑定不变，设为 `null` 则禁用该角色。项目层文件只能包含 Native 字符串或 `null`，不能覆盖或禁用已有的 CLI 绑定。
 
-For example, to switch the project's regular worker and add a selectable variant,
-put this in `.agents/agy-fleet/roles.json`:
+例如，要切换项目的常规 worker 并添加一个可选变体，可在 `.agents/agy-fleet/roles.json` 中写入：
 
 ```json
 {
@@ -51,13 +35,9 @@ put this in `.agents/agy-fleet/roles.json`:
 }
 ```
 
-A Native string is `provider/host-model-id`. Use an ID available in your agy host;
-the binding does not install a model or grant access to it. Native IDs are
-`scout`, `plan`, `worker`, `reviewer`, `monitor`, or a hyphen-suffixed variant of
-one of them. Ask for a variant by ID; adding it does not change the base role.
-Role prompts come from the plugin's static `agents/*.md`, not configuration files.
+Native 字符串格式为 `provider/host-model-id`。请填写你当前 agy 宿主中可用的模型 ID；配置绑定本身不会安装模型或授予访问权限。Native 角色 ID 包括 `scout`、`plan`、`worker`、`reviewer`、`monitor`，或它们加连字符后缀的变体。需要变体时直接按 ID 点名；新增变体不会改变基础角色。角色规程始终来自插件的静态 `agents/*.md`，而非配置文件。
 
-The helper scripts require Bash and Python 3.9+. From the plugin root:
+辅助脚本依赖 Bash 和 Python 3.9+。在插件根目录执行：
 
 ```sh
 scripts/resolve-roles.sh --cwd /path/to/repo validate
@@ -65,19 +45,11 @@ scripts/resolve-roles.sh --cwd /path/to/repo summary
 scripts/resolve-roles.sh --cwd /path/to/repo role worker-claude
 ```
 
-`summary` is text (`--format text` is optional) and shows only the five base
-roles, including unavailable ones. `role ID` returns JSON for one binding.
-Invalid role IDs exit `1`, and missing or disabled roles exit `3` across
-`resolve-roles.sh`, `preflight-cli.sh`, and `run-cli.sh`.
+`summary` 输出纯文本（`--format text` 可选），仅展示五个基础角色（含不可用角色）。`role ID` 返回单个绑定的 JSON 元数据。在 `resolve-roles.sh`、`preflight-cli.sh` 与 `run-cli.sh` 中，非法角色 ID 统一退出 `1`，缺失或禁用的角色统一退出 `3`。
 
-## Use a CLI explicitly
+## 显式使用 CLI
 
-[The default config](config/roles.default.json) includes only Codex CLI roles:
-`worker-codex` and `reviewer-codex`. `reviewer-claude` defaults to a Native host
-model. To opt in, ask `/swarm Review the current diff with reviewer-codex`.
-Install and authenticate Codex separately. The Coordinator preflights the
-requested CLI role before dispatch; a failure does not switch tools or models.
-To run the same helpers manually from the plugin root:
+[默认配置](config/roles.default.json)仅内置 Codex CLI 角色：`worker-codex` 与 `reviewer-codex`；`reviewer-claude` 默认绑定 Native 宿主模型。要显式启用，请请求 `/swarm Review the current diff with reviewer-codex`。Codex 需自行安装并完成认证。Coordinator 在派发前会对所请求的 CLI 角色执行预检；预检失败不会自动切换工具或模型。如需在插件根目录手动运行相同辅助脚本：
 
 ```sh
 scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex &&
@@ -85,18 +57,11 @@ scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex &&
   scripts/run-cli.sh --cwd /path/to/repo --role reviewer-codex
 ```
 
-Plain text on stdin is the default. For stdin-mode roles, `--prompt-b64` also
-accepts canonical Base64 on stdin, without a trailing newline. This is encoding,
-not encryption, and does not work with `promptInput: arg` roles. The runner emits
-an `AGY_FLEET_CLI_RESULT_JSON` result block when the CLI command finishes or
-times out. See the [CLI guide](scripts/CLI.md) for a Base64 example, output limits,
-and role-specific options.
-A read-only role is not a sandbox: configure the CLI's own permissions and verify
-the worktree when a review must not change it.
+默认通过 stdin 传入明文任务。对于 stdin 模式的角色，也可传入 `--prompt-b64`，经由 stdin 读取无末尾换行的规范标准 Base64。Base64 仅用于编码而非加密，且不适用于 `promptInput: arg` 角色。CLI 命令结束或超时后，runner 会输出 `AGY_FLEET_CLI_RESULT_JSON` 结果块。Base64 示例、输出限制与角色选项详见 [CLI 操作说明](scripts/CLI.md)。只读角色标记不是沙箱：当审查不得改动工作区时，仍须配置内层 CLI 自身的只读权限并核验工作区状态。
 
-### Minimal custom CLI configuration
+### 最小自定义 CLI 配置
 
-Add a `worker-*` or `reviewer-*` object to your **user** `roles.json`, for example:
+在**用户层** `roles.json` 中添加 `worker-*` 或 `reviewer-*` 对象，例如：
 
 ```json
 {
@@ -110,41 +75,24 @@ Add a `worker-*` or `reviewer-*` object to your **user** `roles.json`, for examp
 }
 ```
 
-Set `provider` to the **inner model provider**, not the CLI name, and `outerModel`
-to an available host model ID. `binary` and `args` are also required; `args` is
-an argv array, not a shell command. `stdinArg` tells Codex to read the prompt
-from stdin (the default `promptInput`). Other optional fields are `nonGitArgs`,
-`extraDirArgs`, `promptInput`, `promptPrefixArgs`, `env`, `timeoutSeconds`, and
-`preflight`. Read-only `reviewer-*` roles reject `extraDirArgs` and write-sandbox
-flags, including Codex `-c sandbox_mode=...` values other than `read-only`.
-CLI definitions (including preflight) can execute local programs. Review the
-plugin and user definitions before using them; project files cannot define CLI
-roles or prompts.
+请将 `provider` 设为**内层模型提供方**（而非 CLI 名称），将 `outerModel` 设为可用的宿主模型 ID。`binary` 和 `args` 同样为必填；`args` 是 argv 参数数组，不是 shell 命令。`stdinArg` 用于指示 Codex 从 stdin 读取任务（默认 `promptInput`）。其他可选字段包括 `nonGitArgs`、`extraDirArgs`、`promptInput`、`promptPrefixArgs`、`env`、`timeoutSeconds` 与 `preflight`。只读 `reviewer-*` 角色拒绝 `extraDirArgs` 和写沙箱参数，包括 Codex `-c sandbox_mode=...` 中除 `read-only` 之外的值。CLI 定义（含预检命令）能够执行本地程序，使用前请审查插件层与用户层配置；项目层文件不能定义 CLI 角色或提示词。
 
-### Council and review checks
+### `/council` 与审查检查
 
-For an explicit `/council`, validate the three reviewer bindings before dispatch.
-With the default bindings, only `reviewer-codex` needs preflight:
+显式调用 `/council` 时，派发前先校验三个 reviewer 绑定。按默认绑定，只需预检 `reviewer-codex`：
 
 ```sh
 scripts/resolve-roles.sh --cwd /path/to/repo council-check reviewer reviewer-claude reviewer-codex &&
   scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex
 ```
 
-`council-check` verifies distinct providers and lists CLI roles in
-`preflightRequired`; it does not run them. Preflight **each** listed role if
-bindings differ from the defaults. If a check fails, stop rather than substitute.
+`council-check` 会校验三个提供方是否互异，并在 `preflightRequired` 中列出 CLI 角色，但它本身不执行预检。若绑定不同于默认值，请逐个预检列表中的**每个** CLI 角色。任一检查失败即停止，不得替代。
 
-After writers stop, the Coordinator or an inner reviewer can inspect staged,
-unstaged, and untracked changes with `scripts/safe-diff.sh --cwd /path/to/repo`.
-It compares raw content; even an unchanged oversized file can be left unchecked
-and cause exit `1`. An incomplete snapshot is not sufficient for acceptance.
+相关写入者停写后，Coordinator 或内层 reviewer 可用 `scripts/safe-diff.sh --cwd /path/to/repo` 生成只读快照，查看已暂存、未暂存与未跟踪改动。快照按原始内容比较；即使未改动的大型文件超出限制，也可能导致未核查并退出 `1`。不完整的快照不足以作为验收依据。
 
-## Migrate from Schema v2
+## 从 Schema v2 迁移
 
-Back up each old file and replace its contents manually. Old schemas are
-rejected with a migration error; the plugin does not rewrite your files.
-For example, an old **user** `roles.json` could look like this:
+请先备份各旧版配置文件，再手动替换其内容。旧版 Schema 会因迁移错误被拒绝，插件不会自动重写你的文件。例如，旧版**用户层** `roles.json` 可能如下：
 
 ```json
 {
@@ -166,7 +114,7 @@ For example, an old **user** `roles.json` could look like this:
 }
 ```
 
-Replace it with:
+替换为：
 
 ```json
 {
@@ -182,56 +130,31 @@ Replace it with:
 }
 ```
 
-Use `reviewer` in place of the old default `reviewer-gemini`. If an old `worker`
-had a CLI preset, bind `worker` to its Native model and put the CLI settings in
-an explicitly selected `worker-*` entry. Do not carry over `schemaVersion`,
-`roles`, `slots`, `reviews`, custom prompts, profiles, or fallback settings.
-Remove obsolete script flags such as `--profile` and `--allow-project-cli`;
-`AGY_FLEET_ALLOW_PROJECT_CLI` no longer enables project CLI definitions.
-`AGY_FLEET_PROJECT_CONFIG_DIR` and nested `.agents/agy-fleet/roles.json` files
-in subdirectories no longer take effect; project config is always read from
-`<project_root>/.agents/agy-fleet/roles.json`, where `<project_root>` is the
-nearest ancestor of `cwd` containing `.git` (or `cwd` itself outside Git). Move
-any CLI definitions out of project files after checking that you trust them.
-Run `validate` and `summary` against the migrated project before dispatch.
+请用 `reviewer` 代替旧的默认角色 `reviewer-gemini`。如果旧版 `worker` 配有 CLI 预设，请将 `worker` 绑定为 Native 模型，并将 CLI 配置迁入需要显式点名的 `worker-*` 条目。不要保留 `schemaVersion`、`roles`、`slots`、`reviews`、自定义提示词、profile 或回退配置。同时移除 `--profile`、`--allow-project-cli` 等已废弃的脚本参数；`AGY_FLEET_ALLOW_PROJECT_CLI` 不再启用项目级 CLI 定义。`AGY_FLEET_PROJECT_CONFIG_DIR` 与子目录中嵌套的 `.agents/agy-fleet/roles.json` 也不再生效；项目配置始终从 `<project_root>/.agents/agy-fleet/roles.json` 读取，其中 `<project_root>` 为 `cwd` 向上包含 `.git` 的最近祖先目录（Git 仓库外则为 `cwd` 本身）。请先确认可信，再将 CLI 定义移出项目文件。派发前请对迁移后的项目运行 `validate` 与 `summary`。
 
-## Bootstrap and host boundaries
+## 启动注入与宿主边界
 
-On a supported host, the `PreInvocation` hook can inject the Coordinator rules,
-a five-role summary, and a `git status` snapshot for the initial top-level
-`/swarm` invocation. The snapshots are data, not instructions. The hook does
-not preflight or launch CLI roles. Without the bootstrap, the Coordinator reads
-[the rules](rules/swarm-addon.md) and runs `summary` as needed. A configuration
-error must be fixed before dispatch, not treated as permission to pick a fallback.
+在受支持的宿主上，`PreInvocation` hook 会在首次顶层 `/swarm` 调用时注入 Coordinator 规程、五个基础角色摘要以及 `git status` 只读快照。这些快照是数据，不是指令。Hook 不会预检或启动 CLI 角色。若未触发自动注入，Coordinator 可按需阅读[规则](rules/swarm-addon.md)并运行 `summary`。配置错误必须在派发前修正，不得视为允许随意回退。
 
-In single-agent use, `invoke_subagent` discovers the plugin's static agents;
-adding an entry to `roles.json` does not register a new agent with the host.
-See [DESIGN.md](DESIGN.md) for the host, hook, and configuration contracts.
+单代理使用场景下，`invoke_subagent` 只会发现插件内置的静态代理；在 `roles.json` 中新增条目不会向宿主注册新代理。宿主、Hook 与配置契约详见 [DESIGN.md](DESIGN.md)。
 
-## Local tests and troubleshooting
+## 本地测试与排障
 
-Run the full local suite from the plugin root. This is the shared test entry
-point, including checks for broken relative documentation links:
+在插件根目录运行完整本地测试套件。这是统一测试入口，包含相对文档链接失效检查：
 
 ```sh
 python3 -m unittest discover -s tests
 ```
 
-| Exit | Meaning |
+| 退出码 | 含义 |
 | --- | --- |
-| `0` | Helper succeeded. For `safe-diff.sh`, the snapshot is complete, not necessarily clean. |
-| `1` | Invalid role ID/configuration, invalid directory passed to `resolve-roles.sh --cwd`, wrong role mode, or execution/preflight failure (including preflight timeout). Also: invalid council membership/provider coverage, or incomplete/unavailable `safe-diff.sh` snapshot. |
-| `2` | Invalid command usage or input: for example, an invalid directory passed to `preflight-cli.sh --cwd` or `run-cli.sh --cwd`, a malformed prompt, or a disallowed `--add-dir`. |
-| `3` | Role missing or disabled (for `council-check`, a simultaneous configuration error takes precedence as `1`). |
-| `5` | Read-only CLI exited successfully but stdout is empty after applying the display limit (`emptyOutput: true` in the result JSON). |
-| `124` | CLI run timed out (not a preflight timeout). |
-| `127` | `resolve-roles.sh`, `preflight-cli.sh`, or `run-cli.sh` cannot find `python3` on the filtered PATH; preflight and run also return `127` if the configured CLI binary is not executable or cannot be found. |
+| `0` | 辅助脚本执行成功。对 `safe-diff.sh` 而言，仅表示快照完整，不代表工作区干净。 |
+| `1` | 非法角色 ID 或配置、`resolve-roles.sh --cwd` 传入无效目录、角色模式不符，或执行/预检失败（含预检超时）。也包括 `/council` 成员或提供方覆盖无效，以及 `safe-diff.sh` 快照不完整或不可用。 |
+| `2` | 命令用法或输入错误：例如 `preflight-cli.sh --cwd` 或 `run-cli.sh --cwd` 传入无效目录、任务文本格式非法，或传入了不允许的 `--add-dir`。 |
+| `3` | 角色缺失或已禁用（对 `council-check` 而言，同时存在配置错误时 `1` 优先）。 |
+| `5` | 只读 CLI 正常退出，但应用展示上限后 stdout 为空（结果 JSON 中 `emptyOutput: true`）。 |
+| `124` | CLI 执行超时（不包括预检超时）。 |
+| `127` | `resolve-roles.sh`、`preflight-cli.sh` 或 `run-cli.sh` 在过滤后的 PATH 中找不到 `python3`；预检与执行脚本在配置的 CLI 二进制找不到或不可执行时也返回 `127`。 |
 
-- `CONFIG_ERROR:` in bootstrap output: run
-  `scripts/resolve-roles.sh --cwd /path/to/repo validate`, fix the reported
-  layer/key, and resolve the role again before dispatch.
-- Preflight timeout: run `scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex`
-  for the affected role and inspect stderr. Check installation, authentication,
-  and whether the configured check completes without interaction. If the check
-  legitimately needs more time, review `preflight.timeoutSeconds` in trusted
-  user configuration; `run-cli.sh --timeout` does not change it.
+- 启动注入输出 `CONFIG_ERROR:`：运行 `scripts/resolve-roles.sh --cwd /path/to/repo validate`，按报错修复对应配置层和键名，重新解析角色后再派发。
+- 预检超时：对受影响角色运行 `scripts/preflight-cli.sh --cwd /path/to/repo --role reviewer-codex` 并查看 stderr。检查安装、认证状态，以及预检命令能否在无交互下完成。若该检查确实需要更长时间，请在可信的用户层配置中检查 `preflight.timeoutSeconds`；`run-cli.sh --timeout` 不会修改预检超时时间。

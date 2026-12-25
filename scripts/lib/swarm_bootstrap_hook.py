@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 
@@ -187,10 +189,22 @@ def main() -> int:
     if isinstance(artifact_dir, str) and artifact_dir.strip() and "\x00" not in artifact_dir:
         marker_path = Path(artifact_dir) / "scratch" / ".agy-fleet-swarm-bootstrapped"
         try:
-            if marker_path.exists():
-                return fail_open()
+            parent_stat = os.lstat(marker_path.parent)
         except (OSError, ValueError):
-            pass
+            parent_stat = None
+        if parent_stat is not None and (
+            stat.S_ISLNK(parent_stat.st_mode) or not stat.S_ISDIR(parent_stat.st_mode)
+        ):
+            return fail_open()
+        try:
+            marker_stat = os.lstat(marker_path)
+        except FileNotFoundError:
+            marker_stat = None
+        except (OSError, ValueError):
+            marker_stat = None
+        if marker_stat is not None:
+            # Do not follow symlinks; fail open for both existing markers and symlinks.
+            return fail_open()
 
     plugin_root = resolve_plugin_root()
 
@@ -233,13 +247,29 @@ def main() -> int:
     output_text = json.dumps(output, ensure_ascii=True, separators=(",", ":")) + "\n"
 
     marker_created = False
+    scratch_fd: int | None = None
     if marker_path is not None:
         try:
-            marker_path.parent.mkdir(parents=True, exist_ok=True)
+            marker_path.parent.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.mkdir(marker_path.parent, 0o755)
+            except FileExistsError:
+                pass
+            dir_flags = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+            try:
+                scratch_fd = os.open(
+                    str(marker_path.parent),
+                    dir_flags | os.O_DIRECTORY | os.O_NOFOLLOW,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return fail_open()
+                raise
             fd = os.open(
-                str(marker_path),
+                marker_path.name,
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
                 0o644,
+                dir_fd=scratch_fd,
             )
             try:
                 os.write(fd, str(conv_id or "").encode("utf-8"))
@@ -247,16 +277,22 @@ def main() -> int:
                 os.close(fd)
             marker_created = True
         except FileExistsError:
+            if scratch_fd is not None:
+                os.close(scratch_fd)
             return fail_open()
         except OSError:
             marker_created = False
 
-    if not write_stdout(output_text):
-        if marker_created and marker_path is not None:
-            try:
-                marker_path.unlink()
-            except OSError:
-                pass
+    try:
+        if not write_stdout(output_text):
+            if marker_created and marker_path is not None and scratch_fd is not None:
+                try:
+                    os.unlink(marker_path.name, dir_fd=scratch_fd)
+                except OSError:
+                    pass
+    finally:
+        if scratch_fd is not None:
+            os.close(scratch_fd)
     return 0
 
 

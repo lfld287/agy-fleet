@@ -454,6 +454,29 @@ class SwarmBootstrapHookTest(unittest.TestCase):
         self.assertEqual(marker.readlink(), target)
         self.assertFalse(target.exists())
 
+    def test_marker_symlink_to_existing_file_is_not_followed(self):
+        marker = self.artifact_dir / "scratch" / ".agy-fleet-swarm-bootstrapped"
+        marker.parent.mkdir()
+        target = self.base / "existing-target"
+        target.write_text("keep-me\n", encoding="utf-8")
+        marker.symlink_to(target)
+        proc = self.run_hook(self.make_payload())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {})
+        self.assertEqual(marker.readlink(), target)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep-me\n")
+
+    def test_marker_parent_symlink_is_not_followed(self):
+        target_dir = self.base / "outside-scratch"
+        target_dir.mkdir()
+        scratch = self.artifact_dir / "scratch"
+        scratch.symlink_to(target_dir, target_is_directory=True)
+        proc = self.run_hook(self.make_payload())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {})
+        self.assertEqual(scratch.readlink(), target_dir)
+        self.assertFalse((target_dir / ".agy-fleet-swarm-bootstrapped").exists())
+
     def test_git_status_isolates_environment_fsmonitor_and_filters(self):
         filter_log = self.base / "filter-ran"
         monitor_log = self.base / "monitor-ran"
