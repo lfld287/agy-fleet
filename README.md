@@ -12,9 +12,9 @@ agy plugin install https://github.com/lfld287/agy-fleet
 agy plugin install /path/to/agy-fleet
 ```
 
-通过 `/swarm <task>` 启动任务，也可以恢复活跃的 Swarm。普通聊天不会启动 Swarm。默认角色均为 Native：`scout` 负责调研、`plan` 负责设计、`worker` 负责实现、`reviewer` 负责审查，`monitor` 仅在需要时启用。无需调研、规划或审查的简单任务可以跳过对应步骤。[Coordinator 规程](rules/swarm-addon.md) 会按需路由至[剧本](playbooks/)和[工程技能](skills/)。技能也可显式调用，但不会在普通聊天中自动触发。
+通过 `/swarm <task>` 启动任务，也可以恢复活跃的 Swarm。普通聊天不会启动 Swarm。默认角色均为 Native：`scout` 负责调研、`plan` 负责设计、`worker` 负责实现、`reviewer` 负责审查，`monitor` 仅在需要时启用。无需调研、规划或审查的简单任务可以跳过对应步骤。无依赖、文件归属互不冲突的切片默认同轮并行派发多个 `worker`（支持 `tasks` 批量分片与 `n` 同职责副本，默认共用工作区，仅构建或测试状态互踩时改用隔离工作区）。[Coordinator 规程](rules/swarm-addon.md) 会按需路由至[剧本](playbooks/)和[工程技能](skills/)。技能也可显式调用，但不会在普通聊天中自动触发。
 
-需要审查时，默认派发一名 `reviewer`。如需多视角审查，可点名指定具体 reviewer。显式调用 [`/council`](skills/council/SKILL.md) 时，要求 `reviewer`、`reviewer-claude` 与 `reviewer-codex` 覆盖三个已核实的不同提供方；若覆盖不足则停派。常规审查不会自动升级为 `/council` 或启动 CLI。
+需要审查时，小改动派发 1 名 `reviewer`；中高复杂度或多维度改动默认按不同关注点（如逻辑边界、安全并发、测试缺口）同轮并行派发多名同角色 `reviewer`。如需跨提供方异构审查，可点名指定具体角色或显式调用 [`/council`](skills/council/SKILL.md)（要求 `reviewer`、`reviewer-claude` 与 `reviewer-codex` 覆盖三个已核实的不同提供方；若覆盖不足则停派）。常规审查与同角色多视角并审都不会自动升级为 `/council` 或启动 CLI。
 
 ## 绑定宿主模型
 

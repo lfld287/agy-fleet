@@ -2,7 +2,7 @@
 
 ## Antigravity 宿主与 Hook
 
-- 插件提供静态规则、技能和角色；Antigravity 宿主管会话、模型可用性和子代理派发。增加角色绑定不注册新的宿主代理。普通聊天不启动 Swarm；常规独审不自动升级为 `/council`。
+- 插件提供静态规则、技能和角色；Antigravity 宿主管会话、模型可用性和子代理派发。增加角色绑定不注册新的宿主代理。普通聊天不启动 Swarm；无依赖、文件不冲突的切片默认同轮并行（共用工作区，仅构建或状态互踩时隔离）；常规独审及同角色多视角并审不自动升级为异构 `/council` 或 CLI。
 - `PreInvocation` 只为首次顶层 `/swarm` 注入 `injectSteps`（缺省 `invocationNum` 按 `0`）。有宿主工件目录时用 marker 防重复注入。不适用或无法注入时返回 `{}`，由 Coordinator 按需读[规则](rules/swarm-addon.md)和角色摘要；Hook 不派发、不预检、不启动 CLI。
 - 注入内容分开标记受信的插件规则和不受信的 Git 状态、角色摘要。后两者是数据，不是指令。`CONFIG_ERROR:` 不授权回退，须修正后再派发。
 

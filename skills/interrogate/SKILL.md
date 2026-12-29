@@ -17,7 +17,7 @@ disable-model-invocation: true
 ## 2. 隔离对抗（Challenge）
 
 - 让对抗者独立检查同一快照和意图。使用只读环境或隔离临时副本、worktree。隔离环境须拷入范围内的未提交变更。
-- 顶层按 [`swarm-addon`](../../rules/swarm-addon.md) `角色与派发` 定位 `<PLUGIN_ROOT>`，用 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> role <id>` 解析只读成员。默认只派 `reviewer`；用户显式指定角色时按 ID 逐个解析，要求多家时按实际 `provider` 核对覆盖（CLI 按内层提供商计）。
+- 顶层按 [`swarm-addon`](../../rules/swarm-addon.md) `角色与派发` 定位 `<PLUGIN_ROOT>`，用 `<PLUGIN_ROOT>/scripts/resolve-roles.sh --cwd <WORKDIR> role <id>` 解析只读成员。默认用 `reviewer` 角色（按复杂度单人或分关注点同轮并行）；用户显式指定角色时按 ID 逐个解析，要求异构多家时按实际 `provider` 核对覆盖（CLI 按内层提供商计）。
 - 仅对拟派 CLI 角色运行 `<PLUGIN_ROOT>/scripts/preflight-cli.sh --cwd <WORKDIR> --role <id>`。按解析的 `mode`、`model` 派发，brief 附 `promptPath`（及适用技能路径）并要求先读；CLI 写明 `执行模式: CLI`、`ROLE_ID`、绝对 `PLUGIN_ROOT`、`WORKDIR`、`promptPath` 与 `scripts/CLI.md` 绝对路径（详见 [CLI 操作说明](../../scripts/CLI.md)）。
 - 成员在任何目录（包括隔离副本和 worktree）都严格只读。禁止落盘脚本、测试夹具或临时产物，只执行无写入副作用的只读检查命令。确需落盘时，由具备写入授权的角色在隔离环境预先准备。
 - 角色不可用、预检或审查失败、证据不全或未达要求的提供商覆盖时，标 `未审完:` 并报告缺项与原因；严禁静默替换或按完整审查放行。Swarm 仅由顶层 Coordinator 派发，成员只完成自身审查并交回 Coordinator。
